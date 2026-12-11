@@ -30,9 +30,7 @@ In cloud-native environments, sudden billing spikes (e.g., runaway retry loops o
 ```bash
 git clone https://github.com/SahlaThasnim89/cloudguard-finops-agent.git
 cd cloudguard-finops-agent
-python -m venv venv
-source venv/bin/activate
-pip install -r requirements.txt
+uv sync
 ```
 
 ### 2. Configure Environment
@@ -46,13 +44,13 @@ cp .env.example .env
 
 ```bash
 # Start the FastAPI service (connects to the MCP tool server automatically)
-uvicorn app.main:app --reload --port 8000
+uv run uvicorn app.main:app --reload --port 8001
 ```
 
 ### 4. Trigger a Triage Workflow
 
 ```bash
-curl -X POST http://localhost:8000/triage \
+curl -X POST http://localhost:8001/triage \
   -H "Content-Type: application/json" \
   -d '{"alert": "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"}'
 ```
@@ -60,7 +58,7 @@ curl -X POST http://localhost:8000/triage \
 Inspect the returned `thread_id` and proposed fix, then resume execution:
 
 ```bash
-curl -X POST http://localhost:8000/triage/approve \
+curl -X POST http://localhost:8001/triage/approve \
   -H "Content-Type: application/json" \
   -d '{"thread_id": "<your-thread-id>", "approved": true}'
 ```
