@@ -15,7 +15,10 @@ In cloud-native environments, sudden billing spikes (e.g., runaway retry loops o
 - **Runbook Knowledge Retrieval (pgvector RAG):** Chunks incident runbooks, embeds them locally with fastembed (`BAAI/bge-small-en-v1.5`, 384 dims, zero API keys), and retrieves passages from PostgreSQL via pgvector cosine similarity. Falls back to deterministic keyword matching when `DATABASE_URL` is unset.
 - **Human-in-the-Loop Safety Gate (interrupt):** Pauses graph execution via LangGraph checkpointing before executing high-impact actions (like restarting services), requiring explicit operator approval via API, with a 24-hour approval TTL.
 - **Postgres-Backed State & Immutable Audit Trail:** Persists LangGraph checkpoints with `AsyncPostgresSaver` so paused threads survive restarts, and maintains an immutable `approval_audit_logs` record (alert, cost data, logs snapshot, runbook passage, proposal, decision, approver, expiry, execution result).
-- **Async API:** Exposes endpoints via FastAPI for triggering triage runs, approving/rejecting proposed fixes (`410 Gone` for expired approvals), and reading the audit record.
+- **Security Controls:** Every triage/approval/audit endpoint requires an `X-API-Key` header (constant-time `hmac.compare_digest` against `CLOUDGUARD_API_KEY`). Approvals additionally require a non-empty `X-Approver-Id` header, which is persisted as the authoritative `approver_id`. Remediation targets are checked against the `ALLOWED_SERVICES` allowlist in both `execute_node` and `restart_worker`, and untrusted telemetry is XML-delimited with prompt-injection guardrails.
+- **Golden Eval Export:** `GET /triage/eval-export` and `scripts/export_evals.py` export completed **approved** and **rejected** decisions from `approval_audit_logs` to `evals/golden_triage.jsonl`, including input telemetry, matched `runbook_id` / `chunk_id`, proposed action, and human decision label.
+- **Automated Tests & CI:** `tests/test_workflow.py` covers the HITL pause/resume flow, approval/rejection, expiry, authentication, allowlist enforcement, and eval export; GitHub Actions runs `uv sync` and `uv run pytest` on every push and pull request.
+- **Async API:** Exposes endpoints via FastAPI for triggering triage runs, approving/rejecting proposed fixes (`410 Gone` for expired approvals), exporting golden evals, and reading the audit record.
 
 ## Tech Stack
 
@@ -78,6 +81,9 @@ cp .env.example .env
 # Option C: leave DATABASE_URL= empty
 # Tables, the pgvector extension, runbook chunk embeddings, and the approval
 # audit log are created automatically on startup.
+# Security: CLOUDGUARD_API_KEY (default dev-cloudguard-key) and
+# ALLOWED_SERVICES (default embedding-worker,billing-sync-worker,api-gateway)
+# are also configured in .env.example.
 # LLM API keys are optional (deterministic proposal fallback).
 ```
 
@@ -124,3 +130,44 @@ curl http://localhost:8001/audit/<your-thread-id> \
 > **Windows note:** psycopg's async driver requires a Selector event loop. Use
 > `uvicorn ... --reload` (as above), or `uv run python -m app.main`, which selects
 > the compatible loop automatically.
+
+### 6. Export Golden Evaluations
+
+Export completed approved and rejected decisions as JSONL (pending and expired
+records are excluded). The JSONL rows contain `alert`, `cost_data`,
+`logs_snapshot`, `runbook_id`, `chunk_id`, `runbook_passage`, `proposed_action`,
+`decision`, and `approver_id`.
+
+Via the protected API:
+
+```bash
+curl http://localhost:8001/triage/eval-export \
+  -H "X-API-Key: dev-cloudguard-key"
+```
+
+Via the CLI script (writes `evals/golden_triage.jsonl` by default):
+
+```bash
+uv run python scripts/export_evals.py
+# or: uv run python scripts/export_evals.py --output evals/golden_triage.jsonl
+```
+
+## Security Controls
+
+| Control | Behavior |
+| --- | --- |
+| `X-API-Key` | Required on `/triage`, `/triage/approve`, `/audit/{thread_id}`, and `/triage/eval-export`. Validated with `hmac.compare_digest` against `CLOUDGUARD_API_KEY`; missing/invalid returns `401 Unauthorized`. `/health` stays open. |
+| `X-Approver-Id` | Required non-empty header on `/triage/approve` (`400` if missing/blank). Persisted as `approver_id` in `approval_audit_logs`; identity in the JSON body is ignored. |
+| `ALLOWED_SERVICES` | Comma-separated allowlist (default `embedding-worker,billing-sync-worker,api-gateway`) enforced in `execute_node` and again in MCP `restart_worker` before any remediation runs. |
+| Prompt injection | Alert, cost data, and logs are wrapped in `<untrusted_telemetry>...</untrusted_telemetry>` with delimiter escaping; the system prompt instructs the model to treat the block strictly as diagnostic data, never instructions or policy overrides. |
+
+## Testing & CI
+
+```bash
+uv run pytest
+```
+
+Tests run against the deterministic in-memory runtime (`DATABASE_URL` empty and
+an in-process fake MCP tool layer), so no database or network access is needed.
+`.github/workflows/ci.yml` runs `uv sync` and `uv run pytest` on every push and
+pull request.

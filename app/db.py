@@ -34,6 +34,20 @@ logger = logging.getLogger(__name__)
 EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
 EMBEDDING_DIMENSION = 384
 
+EVAL_RECORD_KEYS = (
+    "thread_id",
+    "alert",
+    "cost_data",
+    "logs_snapshot",
+    "runbook_id",
+    "chunk_id",
+    "runbook_passage",
+    "proposed_action",
+    "decision",
+    "approver_id",
+    "decided_at",
+)
+
 
 def _vector_literal(vector: Sequence[float]) -> str:
     """Format an embedding as a pgvector text literal for casting to ::vector."""
@@ -387,6 +401,30 @@ class Database:
                 entry[key] = value.isoformat()
         return entry
 
+    async def list_eval_records(self) -> list[dict[str, Any]]:
+        """Return completed approved/rejected rows formatted for golden eval export."""
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT thread_id, alert, cost_data, logs_snapshot,
+                           runbook_id, chunk_id, runbook_passage, proposed_action,
+                           decision, approver_id, decided_at
+                    FROM approval_audit_logs
+                    WHERE decision IN ('approved', 'rejected')
+                    ORDER BY id ASC
+                    """
+                )
+                rows = await cur.fetchall()
+        records: list[dict[str, Any]] = []
+        for row in rows:
+            record = {key: row.get(key) for key in EVAL_RECORD_KEYS}
+            decided_at = record.get("decided_at")
+            if isinstance(decided_at, datetime):
+                record["decided_at"] = decided_at.isoformat()
+            records.append(record)
+        return records
+
 
 class InMemoryApprovalAudit:
     """Deterministic in-memory audit fallback when DATABASE_URL is unset."""
@@ -453,3 +491,11 @@ class InMemoryApprovalAudit:
     async def get_approval(self, thread_id: str) -> dict[str, Any] | None:
         row = self._rows.get(thread_id)
         return dict(row) if row is not None else None
+
+    async def list_eval_records(self) -> list[dict[str, Any]]:
+        records: list[dict[str, Any]] = []
+        for row in self._rows.values():
+            if row["decision"] not in {"approved", "rejected"}:
+                continue
+            records.append({key: row.get(key) for key in EVAL_RECORD_KEYS})
+        return records

@@ -9,3 +9,6 @@ node_modules/
 neon.ts
 package.json
 package-lock.json
+
+# Generated golden eval export (may contain audit data)
+evals/golden_triage.jsonl

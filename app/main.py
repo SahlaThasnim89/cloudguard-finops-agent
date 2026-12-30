@@ -155,6 +155,22 @@ class AuditEntry(BaseModel):
     decided_at: str | None = None
 
 
+class EvalExportRecord(BaseModel):
+    """One golden evaluation example exported from a completed triage decision."""
+
+    thread_id: str
+    alert: str
+    cost_data: dict[str, Any] | None = None
+    logs_snapshot: str | None = None
+    runbook_id: str | None = None
+    chunk_id: str | None = None
+    runbook_passage: str | None = None
+    proposed_action: str | None = None
+    decision: Literal["approved", "rejected"]
+    approver_id: str | None = None
+    decided_at: str | None = None
+
+
 class HealthResponse(BaseModel):
     """Health check response."""
 
@@ -315,6 +331,18 @@ async def approve_triage(
         approved=approved,
         execution_result=execution_result,
     )
+
+
+@app.get(
+    "/triage/eval-export",
+    response_model=list[EvalExportRecord],
+    dependencies=[Depends(require_api_key)],
+)
+async def export_golden_evals(request: Request) -> list[EvalExportRecord]:
+    """Export completed approved and rejected decisions for golden evaluation."""
+    runtime = _runtime(request)
+    records = await runtime.audit.list_eval_records()
+    return [EvalExportRecord(**record) for record in records]
 
 
 @app.get(
