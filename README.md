@@ -34,7 +34,9 @@ cd cloudguard-finops-agent
 uv sync
 ```
 
-### 2. Start PostgreSQL with pgvector
+### 2. Choose a Database Setup
+
+**Option A — Local PostgreSQL with Docker (recommended for local dev)**
 
 ```bash
 docker compose up -d
@@ -42,15 +44,41 @@ docker compose up -d
 # database=cloudguard user=cloudguard password=cloudguard
 ```
 
+**Option B — Neon (hosted Postgres with pgvector)**
+
+1. Create a project in the [Neon Console](https://console.neon.tech).
+2. Copy a connection string from **Connect** (the pooled URL is fine) and set it
+   as `DATABASE_URL` in `.env`.
+3. Start the app — it enables the `vector` extension and creates all tables
+   (`runbook_chunks`, `approval_audit_logs`, checkpoints), seeds the embedded
+   runbooks, and is ready.
+
+Optional, if you use the Neon CLI and want the repo linked locally:
+
+```bash
+npm i -g neon@latest
+neon login
+neon init -y --agent claude-code --org-id <your-org-id> --project-id <your-project-id>
+```
+
+The app itself only needs `DATABASE_URL`; Neon CLI is not required.
+
+**Option C — In-memory (no database)**
+
+Leave `DATABASE_URL` empty in `.env`. The app runs with `InMemorySaver`,
+deterministic keyword runbook retrieval, and an in-memory audit store.
+
 ### 3. Configure Environment
 
 ```bash
 cp .env.example .env
-# DATABASE_URL=postgresql://cloudguard:cloudguard@localhost:5432/cloudguard matches
-# docker-compose.yml. Postgres tables, the pgvector extension, runbook chunk
-# embeddings, and the approval audit log are created automatically on startup.
-# Leave DATABASE_URL empty to run with InMemorySaver and deterministic keyword
-# runbook fallback. LLM API keys are optional (deterministic proposal fallback).
+# Option A: DATABASE_URL=postgresql://cloudguard:cloudguard@localhost:5432/cloudguard
+#           (the default in .env.example, matches docker-compose.yml)
+# Option B: paste your Neon connection string as DATABASE_URL
+# Option C: leave DATABASE_URL= empty
+# Tables, the pgvector extension, runbook chunk embeddings, and the approval
+# audit log are created automatically on startup.
+# LLM API keys are optional (deterministic proposal fallback).
 ```
 
 ### 4. Run the MCP Server & FastAPI Backend
