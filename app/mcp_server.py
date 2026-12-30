@@ -14,6 +14,8 @@ Run directly to start the server over stdio transport:
 
 from mcp.server.fastmcp import FastMCP
 
+from app.config import get_allowed_services
+
 mcp: FastMCP = FastMCP("cloudguard-mcp-server")
 
 
@@ -71,16 +73,27 @@ def restart_worker(service_name: str) -> str:
     """Restart the worker service with exponential backoff enabled.
 
     WARNING: This is a mutating, high-impact action. Per ARCHITECTURE.md,
-    it must only be invoked after a Human-in-the-Loop approval gate.
+    it must only be invoked after a Human-in-the-Loop approval gate. The
+    service name is also validated against the ALLOWED_SERVICES allowlist.
 
     Args:
         service_name: Name of the service to restart.
 
     Returns:
         Confirmation string describing the restart outcome.
+
+    Raises:
+        ValueError: If the service is not on the remediation allowlist.
     """
+    allowed = get_allowed_services()
+    normalized = service_name.strip().lower()
+    if normalized not in allowed:
+        raise ValueError(
+            f"Service '{service_name}' is not in ALLOWED_SERVICES "
+            f"({sorted(allowed)}); refusing remediation."
+        )
     return (
-        f"Successfully restarted {service_name}: pod rescheduled, "
+        f"Successfully restarted {normalized}: pod rescheduled, "
         "exponential backoff (base=2s, max=60s, jitter=true) enabled, "
         "throttle-aware rate limiter applied."
     )

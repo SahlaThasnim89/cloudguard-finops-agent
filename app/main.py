@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
 import os
 import sys
@@ -12,16 +13,60 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from fastapi import Body, FastAPI, HTTPException, Request
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Security
+from fastapi.security import APIKeyHeader
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from app.agent import compute_expires_at
+from app.config import get_api_key
 from app.runtime import Runtime, create_runtime
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_ALERT = "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"
+
+api_key_scheme = APIKeyHeader(
+    name="X-API-Key",
+    scheme_name="CloudGuardApiKey",
+    description="CloudGuard API key (CLOUDGUARD_API_KEY in .env).",
+    auto_error=False,
+)
+approver_id_scheme = APIKeyHeader(
+    name="X-Approver-Id",
+    scheme_name="ApproverIdentity",
+    description="Authenticated operator identity required for approval decisions.",
+    auto_error=False,
+)
+
+
+async def require_api_key(
+    x_api_key: str | None = Security(api_key_scheme),
+) -> None:
+    """Validate X-API-Key in constant time against CLOUDGUARD_API_KEY."""
+    expected = get_api_key()
+    supplied = (x_api_key or "").strip()
+    if not expected or not hmac.compare_digest(
+        supplied.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing X-API-Key header.",
+            headers={"WWW-Authenticate": "ApiKey"},
+        )
+
+
+def require_approver_id(
+    x_approver_id: str | None = Security(approver_id_scheme),
+) -> str:
+    """Require a non-empty X-Approver-Id header for approval actions."""
+    approver = (x_approver_id or "").strip()
+    if not approver:
+        raise HTTPException(
+            status_code=400,
+            detail="X-Approver-Id header is required for approval decisions.",
+        )
+    return approver
 
 
 @asynccontextmanager
@@ -69,16 +114,14 @@ class TriageResponse(BaseModel):
 
 
 class ApprovalRequest(BaseModel):
-    """Operator decision payload to approve or reject a paused triage thread."""
+    """Operator decision payload to approve or reject a paused triage thread.
+
+    The approver identity is taken exclusively from the X-Approver-Id header,
+    never from the JSON body.
+    """
 
     thread_id: str = Field(..., min_length=1)
     approved: bool
-    approver_id: str = Field(
-        default="operator",
-        min_length=1,
-        max_length=200,
-        description="Identifier of the human operator making the decision.",
-    )
 
 
 class ApprovalResponse(BaseModel):
@@ -170,7 +213,11 @@ async def health() -> HealthResponse:
     return HealthResponse(status="ok")
 
 
-@app.post("/triage", response_model=TriageResponse)
+@app.post(
+    "/triage",
+    response_model=TriageResponse,
+    dependencies=[Depends(require_api_key)],
+)
 async def start_triage(
     request: Request,
     payload: TriageRequest = Body(default_factory=TriageRequest),
@@ -213,10 +260,15 @@ async def start_triage(
     )
 
 
-@app.post("/triage/approve", response_model=ApprovalResponse)
+@app.post(
+    "/triage/approve",
+    response_model=ApprovalResponse,
+    dependencies=[Depends(require_api_key)],
+)
 async def approve_triage(
     request: Request,
     payload: ApprovalRequest,
+    approver_id: str = Depends(require_approver_id),
 ) -> ApprovalResponse:
     """Resume an interrupted thread; reject expired approvals with HTTP 410."""
     runtime = _runtime(request)
@@ -235,7 +287,7 @@ async def approve_triage(
             runtime,
             thread_id=payload.thread_id,
             decision="expired",
-            approver_id=payload.approver_id,
+            approver_id=approver_id,
             execution_result="Approval window expired before operator decision",
         )
         raise HTTPException(
@@ -253,7 +305,7 @@ async def approve_triage(
         runtime,
         thread_id=payload.thread_id,
         decision=decision,
-        approver_id=payload.approver_id,
+        approver_id=approver_id,
         execution_result=execution_result,
     )
 
@@ -265,7 +317,11 @@ async def approve_triage(
     )
 
 
-@app.get("/audit/{thread_id}", response_model=list[AuditEntry])
+@app.get(
+    "/audit/{thread_id}",
+    response_model=list[AuditEntry],
+    dependencies=[Depends(require_api_key)],
+)
 async def get_audit_trail(thread_id: str, request: Request) -> list[AuditEntry]:
     """Return the immutable approval audit record for a triage thread."""
     runtime = _runtime(request)

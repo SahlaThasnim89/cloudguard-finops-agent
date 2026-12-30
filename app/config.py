@@ -12,6 +12,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # Markers that identify the unfilled .env.example DATABASE_URL template.
 _DATABASE_PLACEHOLDER_MARKERS = ("user:password@",)
 DEFAULT_APPROVAL_TTL_HOURS = 24.0
+DEFAULT_DEV_API_KEY = "dev-cloudguard-key"
+DEFAULT_ALLOWED_SERVICES = ("embedding-worker", "billing-sync-worker", "api-gateway")
 
 
 def load_env() -> None:
@@ -51,3 +53,29 @@ def get_approval_ttl_hours() -> float:
     except ValueError:
         return DEFAULT_APPROVAL_TTL_HOURS
     return value if value > 0 else DEFAULT_APPROVAL_TTL_HOURS
+
+
+def get_api_key() -> str:
+    """Return the expected API key (defaults to the documented dev key)."""
+    load_env()
+    value = (os.getenv("CLOUDGUARD_API_KEY") or "").strip()
+    return value or DEFAULT_DEV_API_KEY
+
+
+def get_allowed_services() -> frozenset[str]:
+    """Return the allowlist of services eligible for remediation."""
+    load_env()
+    raw = (os.getenv("ALLOWED_SERVICES") or "").strip()
+    if not raw:
+        return frozenset(DEFAULT_ALLOWED_SERVICES)
+    services = frozenset(
+        item.strip().lower() for item in raw.split(",") if item.strip()
+    )
+    return services or frozenset(DEFAULT_ALLOWED_SERVICES)
+
+
+def is_service_allowed(service_name: str | None) -> bool:
+    """Return True only if the service is on the remediation allowlist."""
+    if not service_name:
+        return False
+    return service_name.strip().lower() in get_allowed_services()

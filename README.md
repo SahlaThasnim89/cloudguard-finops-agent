@@ -93,23 +93,33 @@ uv run uvicorn app.main:app --reload --port 8001
 ```bash
 curl -X POST http://localhost:8001/triage \
   -H "Content-Type: application/json" \
+  -H "X-API-Key: dev-cloudguard-key" \
   -d '{"alert": "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"}'
 ```
 
-Inspect the returned `thread_id`, `runbook_id`, `chunk_id`, `runbook_passage`, and `expires_at`, then resume execution:
+Inspect the returned `thread_id`, `runbook_id`, `chunk_id`, `runbook_passage`, and `expires_at`, then resume execution. The approver identity comes from the `X-Approver-Id` header (required, non-empty):
 
 ```bash
 curl -X POST http://localhost:8001/triage/approve \
   -H "Content-Type: application/json" \
-  -d '{"thread_id": "<your-thread-id>", "approved": true, "approver_id": "you@company.com"}'
+  -H "X-API-Key: dev-cloudguard-key" \
+  -H "X-Approver-Id: you@company.com" \
+  -d '{"thread_id": "<your-thread-id>", "approved": true}'
 ```
 
 Approvals after `expires_at` (24-hour TTL) return `410 Gone` and are recorded as
 `expired` in the audit log. Inspect the audit record for a thread:
 
 ```bash
-curl http://localhost:8001/audit/<your-thread-id>
+curl http://localhost:8001/audit/<your-thread-id> \
+  -H "X-API-Key: dev-cloudguard-key"
 ```
+
+> **Swagger UI:** open `http://localhost:8001/docs`, click **Authorize**, and set
+> `X-API-Key` (`dev-cloudguard-key` from `.env.example`) and `X-Approver-Id`
+> (e.g. `you@company.com`) to test protected endpoints interactively.
+> `/health` remains unauthenticated.
+
 
 > **Windows note:** psycopg's async driver requires a Selector event loop. Use
 > `uvicorn ... --reload` (as above), or `uv run python -m app.main`, which selects
