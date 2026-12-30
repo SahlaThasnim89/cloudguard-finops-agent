@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Protocol, Sequence
 
 GENERIC_GUIDANCE = (
@@ -19,20 +21,24 @@ MAX_CHUNK_CHARS = 500
 
 @dataclass(frozen=True)
 class Runbook:
-    """A single incident runbook."""
+    """A single incident runbook with freshness/version metadata."""
 
     id: str
     title: str
     service_tag: str
     keywords: tuple[str, ...]
     guidance: str
+    version: int = 1
+    max_age_days: int = 90
+    change_type: str = "breaking"
+    last_verified_days_ago: int = 0
 
 
 DEFAULT_RUNBOOKS: tuple[Runbook, ...] = (
     Runbook(
         id="RB-429-RETRY-LOOP",
         title="AWS Bedrock / LLM API HTTP 429 Tight Retry Loop",
-        service_tag="bedrock",
+        service_tag="embedding-worker",
         keywords=(
             "429",
             "too many requests",
@@ -52,11 +58,14 @@ DEFAULT_RUNBOOKS: tuple[Runbook, ...] = (
             "reschedule the pod with exponential backoff (base=2s, max=60s, jitter=true) "
             "and throttle-aware rate limiting enabled."
         ),
+        version=1,
+        max_age_days=90,
+        last_verified_days_ago=5,
     ),
     Runbook(
         id="RB-EC2-AUTOSCALE-RUNAWAY",
         title="Runaway EC2 / Worker Autoscaling Spike",
-        service_tag="ec2",
+        service_tag="billing-sync-worker",
         keywords=(
             "autoscaling",
             "scale out",
@@ -69,11 +78,14 @@ DEFAULT_RUNBOOKS: tuple[Runbook, ...] = (
             "Runbook RB-EC2-AUTOSCALE-RUNAWAY: Inspect dead-letter queue buildup and "
             "cap max replica count before restarting unhealthy worker tasks."
         ),
+        version=1,
+        max_age_days=90,
+        last_verified_days_ago=10,
     ),
     Runbook(
         id="RB-OOM-CRASHLOOP",
         title="Worker OOMKilled / Memory Leak CrashLoop",
-        service_tag="kubernetes",
+        service_tag="embedding-worker",
         keywords=(
             "oom",
             "out of memory",
@@ -85,6 +97,10 @@ DEFAULT_RUNBOOKS: tuple[Runbook, ...] = (
             "Runbook RB-OOM-CRASHLOOP: Reduce batch size, verify memory limits, and "
             "restart the affected worker pod to clear leaked buffers."
         ),
+        version=1,
+        max_age_days=90,
+        # Seeded stale runbook (> 90 days since last verification) for testing.
+        last_verified_days_ago=120,
     ),
 )
 
@@ -98,6 +114,11 @@ class RunbookChunk:
     title: str
     service_tag: str
     content: str
+    version: int = 1
+    max_age_days: int = 90
+    change_type: str = "breaking"
+    last_verified_days_ago: int = 0
+    content_hash: str = ""
 
     def embedding_text(self) -> str:
         """Text embedded for retrieval (title/service context + passage)."""
@@ -106,13 +127,19 @@ class RunbookChunk:
 
 @dataclass(frozen=True)
 class RunbookMatch:
-    """Structured result of runbook retrieval."""
+    """Structured result of runbook retrieval including freshness metadata."""
 
     runbook_id: str | None
     chunk_id: str | None
     title: str
     content: str
     similarity: float | None = None
+    service_tag: str | None = None
+    version: int | None = None
+    max_age_days: int | None = None
+    change_type: str | None = None
+    content_hash: str | None = None
+    last_verified_at: str | None = None
 
 
 NO_MATCH = RunbookMatch(
@@ -183,6 +210,11 @@ def build_runbook_chunks(entries: Sequence[Runbook] = DEFAULT_RUNBOOKS) -> list[
                     title=entry.title,
                     service_tag=entry.service_tag,
                     content=content,
+                    version=entry.version,
+                    max_age_days=entry.max_age_days,
+                    change_type=entry.change_type,
+                    last_verified_days_ago=entry.last_verified_days_ago,
+                    content_hash=hashlib.sha256(content.encode("utf-8")).hexdigest(),
                 )
             )
     return chunks
@@ -218,6 +250,10 @@ class InMemoryRunbooks:
         entry, _ = best_keyword_match(query, self._entries)
         if entry is None:
             return NO_MATCH
+
+        last_verified_at = (
+            datetime.now(timezone.utc) - timedelta(days=entry.last_verified_days_ago)
+        ).isoformat()
         chunks = [chunk for chunk in self._chunks if chunk.runbook_id == entry.id]
         if not chunks:
             return RunbookMatch(
@@ -225,7 +261,16 @@ class InMemoryRunbooks:
                 chunk_id=None,
                 title=entry.title,
                 content=entry.guidance,
+                service_tag=entry.service_tag,
+                version=entry.version,
+                max_age_days=entry.max_age_days,
+                change_type=entry.change_type,
+                content_hash=hashlib.sha256(
+                    entry.guidance.encode("utf-8")
+                ).hexdigest(),
+                last_verified_at=last_verified_at,
             )
+
         normalized = query.lower()
         # Prefer the chunk containing the most runbook keywords; stable tie-break
         # by chunk order.
@@ -243,4 +288,10 @@ class InMemoryRunbooks:
             chunk_id=chunk.chunk_id,
             title=chunk.title,
             content=chunk.content,
+            service_tag=chunk.service_tag,
+            version=chunk.version,
+            max_age_days=chunk.max_age_days,
+            change_type=chunk.change_type,
+            content_hash=chunk.content_hash,
+            last_verified_at=last_verified_at,
         )

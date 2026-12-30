@@ -109,6 +109,11 @@ class TriageResponse(BaseModel):
     runbook_id: str | None
     chunk_id: str | None
     runbook_passage: str
+    runbook_is_stale: bool
+    runbook_version: int | None
+    runbook_content_hash: str | None
+    last_verified_at: str | None
+    staleness_warning: str | None
     expires_at: str
     cost_data: dict[str, Any]
 
@@ -144,6 +149,11 @@ class AuditEntry(BaseModel):
     runbook_id: str | None = None
     chunk_id: str | None = None
     runbook_passage: str | None = None
+    runbook_is_stale: bool | None = False
+    runbook_version: int | None = None
+    runbook_content_hash: str | None = None
+    last_verified_at: str | None = None
+    staleness_warning: str | None = None
     root_cause: str | None = None
     target_service: str | None = None
     proposed_action: str | None = None
@@ -271,6 +281,11 @@ async def start_triage(
         runbook_id=result.get("runbook_id"),
         chunk_id=result.get("chunk_id"),
         runbook_passage=passage,
+        runbook_is_stale=bool(result.get("runbook_is_stale", False)),
+        runbook_version=result.get("runbook_version"),
+        runbook_content_hash=result.get("runbook_content_hash"),
+        last_verified_at=result.get("last_verified_at"),
+        staleness_warning=result.get("staleness_warning"),
         expires_at=result.get("expires_at") or expires_at,
         cost_data=result.get("cost_data", {}),
     )

@@ -16,7 +16,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Sequence
 
 from psycopg.rows import dict_row
@@ -140,9 +140,35 @@ class Database:
                         service_tag TEXT NOT NULL,
                         content TEXT NOT NULL,
                         embedding vector({EMBEDDING_DIMENSION}) NOT NULL,
-                        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        last_verified_at TIMESTAMPTZ DEFAULT NOW(),
+                        max_age_days INT DEFAULT 90,
+                        version INT DEFAULT 1,
+                        content_hash TEXT,
+                        change_type TEXT DEFAULT 'breaking'
                     )
                     """
+                )
+                # Additive upgrades for existing runbook_chunks tables.
+                await cur.execute(
+                    "ALTER TABLE runbook_chunks ADD COLUMN IF NOT EXISTS "
+                    "last_verified_at TIMESTAMPTZ DEFAULT NOW()"
+                )
+                await cur.execute(
+                    "ALTER TABLE runbook_chunks ADD COLUMN IF NOT EXISTS "
+                    "max_age_days INT DEFAULT 90"
+                )
+                await cur.execute(
+                    "ALTER TABLE runbook_chunks ADD COLUMN IF NOT EXISTS "
+                    "version INT DEFAULT 1"
+                )
+                await cur.execute(
+                    "ALTER TABLE runbook_chunks ADD COLUMN IF NOT EXISTS "
+                    "content_hash TEXT"
+                )
+                await cur.execute(
+                    "ALTER TABLE runbook_chunks ADD COLUMN IF NOT EXISTS "
+                    "change_type TEXT DEFAULT 'breaking'"
                 )
                 await cur.execute(
                     """
@@ -170,9 +196,35 @@ class Database:
                         expires_at TIMESTAMPTZ NOT NULL,
                         execution_result TEXT,
                         created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
-                        decided_at TIMESTAMPTZ
+                        decided_at TIMESTAMPTZ,
+                        runbook_is_stale BOOLEAN DEFAULT FALSE,
+                        staleness_warning TEXT,
+                        runbook_version INT,
+                        runbook_content_hash TEXT,
+                        last_verified_at TIMESTAMPTZ
                     )
                     """
+                )
+                # Additive upgrades for existing approval_audit_logs tables.
+                await cur.execute(
+                    "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
+                    "runbook_is_stale BOOLEAN DEFAULT FALSE"
+                )
+                await cur.execute(
+                    "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
+                    "staleness_warning TEXT"
+                )
+                await cur.execute(
+                    "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
+                    "runbook_version INT"
+                )
+                await cur.execute(
+                    "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
+                    "runbook_content_hash TEXT"
+                )
+                await cur.execute(
+                    "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
+                    "last_verified_at TIMESTAMPTZ"
                 )
                 await cur.execute(
                     "CREATE INDEX IF NOT EXISTS approval_audit_logs_decision_idx "
@@ -202,6 +254,11 @@ class Database:
                             OR NEW.proposed_action IS DISTINCT FROM OLD.proposed_action
                             OR NEW.expires_at IS DISTINCT FROM OLD.expires_at
                             OR NEW.created_at IS DISTINCT FROM OLD.created_at
+                            OR NEW.runbook_is_stale IS DISTINCT FROM OLD.runbook_is_stale
+                            OR NEW.staleness_warning IS DISTINCT FROM OLD.staleness_warning
+                            OR NEW.runbook_version IS DISTINCT FROM OLD.runbook_version
+                            OR NEW.runbook_content_hash IS DISTINCT FROM OLD.runbook_content_hash
+                            OR NEW.last_verified_at IS DISTINCT FROM OLD.last_verified_at
                             OR NEW.decision NOT IN ('approved', 'rejected', 'expired')
                         THEN
                             RAISE EXCEPTION 'approval_audit_logs only allows a one-time pending-to-final decision';
@@ -227,36 +284,38 @@ class Database:
                 )
 
     async def seed_runbook_chunks(self) -> None:
-        """Idempotently chunk, embed, and upsert runbooks into ``runbook_chunks``."""
+        """Idempotently chunk, embed, and upsert runbooks with freshness metadata."""
         chunks = build_runbook_chunks(DEFAULT_RUNBOOKS)
-        async with self.pool.connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute("SELECT chunk_id, content FROM runbook_chunks")
-                existing = {row["chunk_id"]: row["content"] for row in await cur.fetchall()}
-
-        changed = [chunk for chunk in chunks if existing.get(chunk.chunk_id) != chunk.content]
-        if not changed:
-            return
-
         vectors = await asyncio.to_thread(
             self._embedder.embed_passages,
-            [chunk.embedding_text() for chunk in changed],
+            [chunk.embedding_text() for chunk in chunks],
         )
+        now = datetime.now(timezone.utc)
         async with self.pool.connection() as conn:
             async with conn.cursor() as cur:
-                for chunk, vector in zip(changed, vectors, strict=True):
+                for chunk, vector in zip(chunks, vectors, strict=True):
+                    last_verified_at = now - timedelta(
+                        days=chunk.last_verified_days_ago
+                    )
                     await cur.execute(
                         """
                         INSERT INTO runbook_chunks (
-                            runbook_id, chunk_id, title, service_tag, content, embedding
+                            runbook_id, chunk_id, title, service_tag, content,
+                            embedding, last_verified_at, max_age_days, version,
+                            content_hash, change_type
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s::vector)
+                        VALUES (%s, %s, %s, %s, %s, %s::vector, %s, %s, %s, %s, %s)
                         ON CONFLICT (chunk_id) DO UPDATE SET
                             runbook_id = EXCLUDED.runbook_id,
                             title = EXCLUDED.title,
                             service_tag = EXCLUDED.service_tag,
                             content = EXCLUDED.content,
-                            embedding = EXCLUDED.embedding
+                            embedding = EXCLUDED.embedding,
+                            last_verified_at = EXCLUDED.last_verified_at,
+                            max_age_days = EXCLUDED.max_age_days,
+                            version = EXCLUDED.version,
+                            content_hash = EXCLUDED.content_hash,
+                            change_type = EXCLUDED.change_type
                         """,
                         (
                             chunk.runbook_id,
@@ -265,9 +324,14 @@ class Database:
                             chunk.service_tag,
                             chunk.content,
                             _vector_literal(vector),
+                            last_verified_at,
+                            chunk.max_age_days,
+                            chunk.version,
+                            chunk.content_hash,
+                            chunk.change_type,
                         ),
                     )
-        logger.info("Seeded/updated %d runbook chunk(s).", len(changed))
+        logger.info("Seeded/updated %d runbook chunk(s).", len(chunks))
 
     async def retrieve(self, query: str) -> RunbookMatch:
         """Return the nearest runbook chunk by pgvector cosine similarity."""
@@ -277,7 +341,9 @@ class Database:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
-                    SELECT runbook_id, chunk_id, title, content,
+                    SELECT runbook_id, chunk_id, title, content, service_tag,
+                           version, max_age_days, change_type, content_hash,
+                           last_verified_at,
                            1 - (embedding <=> %s::vector) AS similarity
                     FROM runbook_chunks
                     ORDER BY embedding <=> %s::vector
@@ -291,6 +357,9 @@ class Database:
             return NO_MATCH
 
         similarity = float(row["similarity"])
+        last_verified_at = row["last_verified_at"]
+        if isinstance(last_verified_at, datetime):
+            last_verified_at = last_verified_at.isoformat()
         logger.info(
             "Runbook match: %s / %s (cosine similarity %.3f)",
             row["runbook_id"],
@@ -303,6 +372,12 @@ class Database:
             title=row["title"],
             content=row["content"],
             similarity=similarity,
+            service_tag=row["service_tag"],
+            version=row["version"],
+            max_age_days=row["max_age_days"],
+            change_type=row["change_type"],
+            content_hash=row["content_hash"],
+            last_verified_at=last_verified_at,
         )
 
     async def record_pending(
@@ -319,6 +394,11 @@ class Database:
         target_service: str | None,
         proposed_action: str | None,
         expires_at: str,
+        runbook_is_stale: bool = False,
+        staleness_warning: str | None = None,
+        runbook_version: int | None = None,
+        runbook_content_hash: str | None = None,
+        last_verified_at: str | None = None,
     ) -> None:
         """Insert a pending audit row; idempotent because the graph node reruns on resume."""
         cost_json = json.dumps(cost_data) if cost_data is not None else None
@@ -329,9 +409,15 @@ class Database:
                     INSERT INTO approval_audit_logs (
                         thread_id, alert, cost_data, logs_snapshot, runbook_id,
                         chunk_id, runbook_passage, root_cause, target_service,
-                        proposed_action, decision, expires_at
+                        proposed_action, decision, expires_at,
+                        runbook_is_stale, staleness_warning, runbook_version,
+                        runbook_content_hash, last_verified_at
                     )
-                    VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, 'pending', %s::timestamptz)
+                    VALUES (
+                        %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s,
+                        'pending', %s::timestamptz,
+                        %s, %s, %s, %s, %s::timestamptz
+                    )
                     ON CONFLICT (thread_id) DO NOTHING
                     """,
                     (
@@ -346,6 +432,11 @@ class Database:
                         target_service,
                         proposed_action,
                         expires_at,
+                        bool(runbook_is_stale),
+                        staleness_warning,
+                        runbook_version,
+                        runbook_content_hash,
+                        last_verified_at,
                     ),
                 )
 
@@ -385,7 +476,9 @@ class Database:
                     SELECT id, thread_id, alert, cost_data, logs_snapshot,
                            runbook_id, chunk_id, runbook_passage, root_cause,
                            target_service, proposed_action, decision, approver_id,
-                           expires_at, execution_result, created_at, decided_at
+                           expires_at, execution_result, created_at, decided_at,
+                           runbook_is_stale, staleness_warning, runbook_version,
+                           runbook_content_hash, last_verified_at
                     FROM approval_audit_logs
                     WHERE thread_id = %s
                     """,
@@ -395,7 +488,7 @@ class Database:
         if row is None:
             return None
         entry = dict(row)
-        for key in ("expires_at", "created_at", "decided_at"):
+        for key in ("expires_at", "created_at", "decided_at", "last_verified_at"):
             value = entry.get(key)
             if isinstance(value, datetime):
                 entry[key] = value.isoformat()
@@ -446,6 +539,11 @@ class InMemoryApprovalAudit:
         target_service: str | None,
         proposed_action: str | None,
         expires_at: str,
+        runbook_is_stale: bool = False,
+        staleness_warning: str | None = None,
+        runbook_version: int | None = None,
+        runbook_content_hash: str | None = None,
+        last_verified_at: str | None = None,
     ) -> None:
         if thread_id in self._rows:
             return
@@ -467,6 +565,11 @@ class InMemoryApprovalAudit:
             "execution_result": None,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "decided_at": None,
+            "runbook_is_stale": bool(runbook_is_stale),
+            "staleness_warning": staleness_warning,
+            "runbook_version": runbook_version,
+            "runbook_content_hash": runbook_content_hash,
+            "last_verified_at": last_verified_at,
         }
 
     async def record_decision(

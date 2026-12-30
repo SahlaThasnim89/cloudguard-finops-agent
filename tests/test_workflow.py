@@ -46,16 +46,22 @@ MOCK_LOGS = (
 class FakeMCPTool:
     """In-process stand-in for a LangChain MCP tool."""
 
-    def __init__(self, name: str, calls: list[tuple[str, dict[str, Any]]]) -> None:
+    def __init__(
+        self,
+        name: str,
+        calls: list[tuple[str, dict[str, Any]]],
+        responses: dict[str, Any],
+    ) -> None:
         self.name = name
         self._calls = calls
+        self._responses = responses
 
     async def ainvoke(self, args: dict[str, Any]) -> Any:
         self._calls.append((self.name, dict(args)))
         if self.name == "get_cost_spike":
-            return dict(MOCK_COST_DATA)
+            return dict(self._responses["cost_data"])
         if self.name == "get_service_logs":
-            return MOCK_LOGS
+            return self._responses["logs"]
         if self.name == "restart_worker":
             service = args.get("service_name", "")
             return f"Successfully restarted {service}: pod rescheduled."
@@ -63,14 +69,22 @@ class FakeMCPTool:
 
 
 @pytest.fixture
-def mcp_calls(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[str, Any]]]:
+def mcp_state() -> dict[str, Any]:
+    """Mutable telemetry responses returned by the fake MCP tools."""
+    return {"cost_data": dict(MOCK_COST_DATA), "logs": MOCK_LOGS}
+
+
+@pytest.fixture
+def mcp_calls(
+    monkeypatch: pytest.MonkeyPatch, mcp_state: dict[str, Any]
+) -> list[tuple[str, dict[str, Any]]]:
     """Patch the MCP session opener with in-process tools and record calls."""
     calls: list[tuple[str, dict[str, Any]]] = []
 
     @asynccontextmanager
     async def fake_open_mcp_tools():
         yield {
-            name: FakeMCPTool(name, calls)
+            name: FakeMCPTool(name, calls, mcp_state)
             for name in ("get_cost_spike", "get_service_logs", "restart_worker")
         }
 
@@ -106,6 +120,11 @@ def test_triage_pauses_at_interrupt_with_runbook_and_expiry(client: TestClient) 
     assert data["runbook_id"] == "RB-429-RETRY-LOOP"
     assert data["chunk_id"] == "RB-429-RETRY-LOOP::chunk-00"
     assert data["runbook_passage"]
+    assert data["runbook_is_stale"] is False
+    assert data["staleness_warning"] is None
+    assert data["runbook_version"] == 1
+    assert data["runbook_content_hash"]
+    assert data["last_verified_at"]
 
     expires_at = datetime.fromisoformat(data["expires_at"])
     if expires_at.tzinfo is None:
@@ -121,11 +140,61 @@ def test_triage_pauses_at_interrupt_with_runbook_and_expiry(client: TestClient) 
     assert payload["runbook_id"] == data["runbook_id"]
     assert payload["chunk_id"] == data["chunk_id"]
     assert payload["runbook_passage"] == data["runbook_passage"]
+    assert payload["runbook_is_stale"] == data["runbook_is_stale"]
+    assert payload["runbook_version"] == data["runbook_version"]
+    assert payload["runbook_content_hash"] == data["runbook_content_hash"]
+    assert payload["last_verified_at"] == data["last_verified_at"]
+    assert payload["staleness_warning"] == data["staleness_warning"]
     assert payload["expires_at"] == data["expires_at"]
 
     audit = asyncio.run(runtime.audit.get_approval(data["thread_id"]))
     assert audit is not None
     assert audit["decision"] == "pending"
+    assert audit["runbook_is_stale"] is False
+    assert audit["runbook_version"] == 1
+    assert audit["runbook_content_hash"] == data["runbook_content_hash"]
+    assert audit["last_verified_at"] == data["last_verified_at"]
+    assert audit["staleness_warning"] is None
+
+
+def test_stale_runbook_flags_warning(
+    client: TestClient, mcp_state: dict[str, Any]
+) -> None:
+    mcp_state["logs"] = (
+        "[embedding-worker] ERROR Worker OOMKilled: out of memory, "
+        "exit code 137, crashloop\n"
+        "[embedding-worker] ERROR memory usage exceeded limit; container restarting"
+    )
+
+    data = _start_triage(client, alert="Worker pod OOMKilled in crashloop")
+
+    assert data["runbook_id"] == "RB-OOM-CRASHLOOP"
+    assert data["runbook_is_stale"] is True
+    assert data["staleness_warning"] is not None
+    assert "stale runbook warning" in data["staleness_warning"].lower()
+    assert data["runbook_version"] == 1
+    assert data["runbook_content_hash"]
+    assert data["last_verified_at"]
+
+    runtime = client.app.state.runtime
+    config = {"configurable": {"thread_id": data["thread_id"]}}
+    snapshot = asyncio.run(runtime.graph.aget_state(config))
+    assert snapshot.interrupts
+    payload = snapshot.interrupts[0].value
+    assert payload["runbook_is_stale"] is True
+    assert payload["staleness_warning"] == data["staleness_warning"]
+    assert payload["runbook_version"] == data["runbook_version"]
+    assert payload["runbook_content_hash"] == data["runbook_content_hash"]
+    assert payload["last_verified_at"] == data["last_verified_at"]
+
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["runbook_is_stale"] is True
+    assert audit["staleness_warning"] == data["staleness_warning"]
+    assert audit["runbook_version"] == data["runbook_version"]
+    assert audit["runbook_content_hash"] == data["runbook_content_hash"]
+    assert audit["last_verified_at"] == data["last_verified_at"]
 
 
 def test_approve_executes_restart_worker_once(

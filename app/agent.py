@@ -36,7 +36,7 @@ from app.config import (
     is_valid_api_key,
     load_env,
 )
-from app.runbooks import InMemoryRunbooks, RunbookRetriever
+from app.runbooks import InMemoryRunbooks, RunbookMatch, RunbookRetriever
 
 logger = logging.getLogger(__name__)
 
@@ -56,6 +56,11 @@ class TriageState(TypedDict):
     runbook_id: NotRequired[str | None]
     chunk_id: NotRequired[str | None]
     runbook_passage: NotRequired[str]
+    runbook_is_stale: NotRequired[bool]
+    staleness_warning: NotRequired[str | None]
+    runbook_version: NotRequired[int | None]
+    runbook_content_hash: NotRequired[str | None]
+    last_verified_at: NotRequired[str | None]
     expires_at: NotRequired[str]
     root_cause: NotRequired[str]
     target_service: NotRequired[str]
@@ -239,6 +244,50 @@ def _deterministic_proposal(state: TriageState) -> RemediationProposal:
     )
 
 
+def _evaluate_runbook_staleness(
+    match: RunbookMatch, target_service: str
+) -> tuple[bool, str | None]:
+    """Flag a runbook as stale if it is too old or targets a different service."""
+    if match.runbook_id is None:
+        return False, None
+
+    reasons: list[str] = []
+    if match.last_verified_at:
+        try:
+            verified_at = datetime.fromisoformat(
+                match.last_verified_at.replace("Z", "+00:00")
+            )
+            if verified_at.tzinfo is None:
+                verified_at = verified_at.replace(tzinfo=timezone.utc)
+            max_age_days = match.max_age_days if match.max_age_days is not None else 90
+            age = datetime.now(timezone.utc) - verified_at
+            if age > timedelta(days=max_age_days):
+                reasons.append(
+                    f"runbook last verified {age.days} days ago exceeds "
+                    f"max age {max_age_days} days"
+                )
+        except ValueError:
+            reasons.append("runbook verification timestamp is invalid")
+
+    if (
+        match.service_tag
+        and match.service_tag.strip().lower() != target_service.strip().lower()
+    ):
+        reasons.append(
+            f"runbook service tag '{match.service_tag}' does not match "
+            f"target service '{target_service}'"
+        )
+
+    if not reasons:
+        return False, None
+    warning = (
+        "Stale runbook warning: "
+        + "; ".join(reasons)
+        + ". Review and verify the runbook before approving remediation."
+    )
+    return True, warning
+
+
 async def triage_node(
     state: TriageState, runbooks: RunbookRetriever
 ) -> dict[str, Any]:
@@ -269,8 +318,12 @@ async def triage_node(
         if not logs:
             logs = f"ERROR: Failed to fetch service logs via MCP: {exc}"
 
+    target_service = _infer_service_name(alert, cost_data)
     runbook_query = f"{alert}\n{cost_data.get('reason_hint', '')}\n{logs}"
     runbook_match = await runbooks.retrieve(runbook_query)
+    runbook_is_stale, staleness_warning = _evaluate_runbook_staleness(
+        runbook_match, target_service
+    )
 
     return {
         "cost_data": cost_data,
@@ -278,6 +331,11 @@ async def triage_node(
         "runbook_id": runbook_match.runbook_id,
         "chunk_id": runbook_match.chunk_id,
         "runbook_passage": runbook_match.content,
+        "runbook_is_stale": runbook_is_stale,
+        "staleness_warning": staleness_warning,
+        "runbook_version": runbook_match.version,
+        "runbook_content_hash": runbook_match.content_hash,
+        "last_verified_at": runbook_match.last_verified_at,
     }
 
 
@@ -374,6 +432,11 @@ async def approval_gate_node(
             target_service=state.get("target_service", ""),
             proposed_action=state.get("proposed_action", ""),
             expires_at=expires_at,
+            runbook_is_stale=bool(state.get("runbook_is_stale", False)),
+            staleness_warning=state.get("staleness_warning"),
+            runbook_version=state.get("runbook_version"),
+            runbook_content_hash=state.get("runbook_content_hash"),
+            last_verified_at=state.get("last_verified_at"),
         )
 
     decision = interrupt(
@@ -386,6 +449,11 @@ async def approval_gate_node(
             "runbook_id": state.get("runbook_id"),
             "chunk_id": state.get("chunk_id"),
             "runbook_passage": state.get("runbook_passage", ""),
+            "runbook_is_stale": bool(state.get("runbook_is_stale", False)),
+            "runbook_version": state.get("runbook_version"),
+            "runbook_content_hash": state.get("runbook_content_hash"),
+            "last_verified_at": state.get("last_verified_at"),
+            "staleness_warning": state.get("staleness_warning"),
             "expires_at": expires_at,
         }
     )
@@ -486,6 +554,8 @@ async def _smoke_test() -> None:
         print("Runbook ID:", result.get("runbook_id"))
         print("Chunk ID:", result.get("chunk_id"))
         print("Runbook passage:", result.get("runbook_passage"))
+        print("Runbook stale:", result.get("runbook_is_stale"))
+        print("Staleness warning:", result.get("staleness_warning"))
         print("Expires at:", result.get("expires_at"))
         print("Interrupt payload:", result.get("__interrupt__"))
     finally:
