@@ -31,6 +31,7 @@ from pydantic import BaseModel, Field
 
 from app.config import (
     PROJECT_ROOT,
+    get_allowed_services,
     get_approval_ttl_hours,
     is_service_allowed,
     is_valid_api_key,
@@ -67,6 +68,8 @@ class TriageState(TypedDict):
     proposed_action: NotRequired[str]
     approved: NotRequired[bool | None]
     execution_result: NotRequired[str]
+    execution_aborted: NotRequired[bool]
+    drift_reason: NotRequired[str | None]
 
 
 def compute_expires_at() -> str:
@@ -468,8 +471,156 @@ async def approval_gate_node(
     return {"approved": approved, "expires_at": expires_at}
 
 
-async def execute_node(state: TriageState) -> dict[str, Any]:
-    """Execute restart_worker via MCP only when approved and allowlisted."""
+_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
+_SERVICE_NAME_RE = re.compile(
+    r"\b[a-z0-9]+(?:-[a-z0-9]+)*(?:-worker|-gateway|-service)\b"
+)
+_BACKTICK_RE = re.compile(r"`([^`]+)`")
+_COMMAND_WORD_RE = re.compile(
+    r"\b(?:restart_worker|[a-z][a-z0-9_]*(?:_worker|_pod|_deployment|_service)"
+    r"|kubectl|helm|systemctl|docker|aws|gcloud|az)\b"
+)
+
+_RECOVERY_LOG_MARKERS = (
+    "recovered",
+    "recovery complete",
+    "resolved",
+    "healthy",
+    "all clear",
+    "back to normal",
+    "no errors",
+    "no error",
+    "no throttling",
+    "no retries",
+    "no anomalies",
+    "anomaly cleared",
+    "operational",
+    "service ok",
+    "status: ok",
+)
+_ACTIVE_ANOMALY_MARKERS = (
+    "error",
+    "failed",
+    "warn",
+    "critical",
+    "exception",
+    "429",
+    "throttle",
+    "retry loop",
+    "crashloop",
+    "oom",
+    "timeout",
+    "unhealthy",
+    "exceeded",
+)
+
+
+def _extract_material_fingerprint(text: str) -> dict[str, tuple[str, ...]]:
+    """Extract material runbook elements: numbers, service names, and commands."""
+    lowered = (text or "").lower()
+    numbers = tuple(sorted(_NUMBER_RE.findall(lowered)))
+
+    services = set(_SERVICE_NAME_RE.findall(lowered))
+    for service in get_allowed_services():
+        if service in lowered:
+            services.add(service)
+
+    commands: set[str] = set()
+    for span in _BACKTICK_RE.findall(lowered):
+        normalized = " ".join(span.split())
+        if normalized:
+            commands.add(normalized)
+    for token in _COMMAND_WORD_RE.findall(lowered):
+        commands.add(token)
+
+    return {
+        "numbers": numbers,
+        "services": tuple(sorted(services)),
+        "commands": tuple(sorted(commands)),
+    }
+
+
+def _classify_chunk_drift(
+    old_content: str, new_content: str, change_type: str | None
+) -> tuple[bool, str]:
+    """Return (is_breaking, detail) for a changed runbook chunk."""
+    if (change_type or "").strip().lower() == "breaking":
+        return True, "runbook chunk is explicitly tagged change_type='breaking'"
+
+    old_fingerprint = _extract_material_fingerprint(old_content)
+    new_fingerprint = _extract_material_fingerprint(new_content)
+    changed = [
+        label
+        for key, label in (
+            ("numbers", "numeric thresholds"),
+            ("services", "service names"),
+            ("commands", "CLI/tool commands"),
+        )
+        if old_fingerprint[key] != new_fingerprint[key]
+    ]
+    if changed:
+        return True, "material runbook edit changed " + ", ".join(changed)
+
+    return (
+        False,
+        "minor typo/formatting edit with identical thresholds, services, and commands",
+    )
+
+
+async def _check_chunk_drift(
+    state: TriageState, runbooks: RunbookRetriever
+) -> tuple[bool, str | None, str | None]:
+    """Compare the pinned chunk's live metadata against values frozen at interrupt."""
+    chunk_id = state.get("chunk_id")
+    if not chunk_id:
+        return False, None, None
+
+    current = await runbooks.get_chunk(chunk_id)
+    if current is None:
+        reason = (
+            f"Pinned runbook chunk '{chunk_id}' is no longer available; "
+            "cannot re-verify the approved remediation."
+        )
+        return True, reason, None
+
+    frozen_hash = state.get("runbook_content_hash")
+    frozen_version = state.get("runbook_version")
+    if current.content_hash == frozen_hash and current.version == frozen_version:
+        return False, None, None
+
+    breaking, detail = _classify_chunk_drift(
+        state.get("runbook_passage") or "",
+        current.content or "",
+        current.change_type,
+    )
+    version_note = f"version {frozen_version} -> {current.version}"
+    if breaking:
+        reason = (
+            f"Runbook chunk '{chunk_id}' drifted with a breaking change: "
+            f"{detail} ({version_note})."
+        )
+        return True, reason, None
+
+    note = (
+        f"runbook chunk '{chunk_id}' had a {detail} ({version_note})"
+    )
+    return False, None, note
+
+
+def _service_already_recovered(logs: str) -> bool:
+    """Return True when live logs indicate the incident has already cleared."""
+    text = (logs or "").strip().lower()
+    if not text:
+        return True
+    if any(marker in text for marker in _RECOVERY_LOG_MARKERS):
+        return True
+    return not any(marker in text for marker in _ACTIVE_ANOMALY_MARKERS)
+
+
+async def execute_node(
+    state: TriageState, runbooks: RunbookRetriever | None = None
+) -> dict[str, Any]:
+    """Execute restart_worker only when approved, allowlisted, drift-free, and still active."""
     if state.get("approved") is not True:
         return {"execution_result": "Remediation rejected by operator"}
 
@@ -487,13 +638,68 @@ async def execute_node(state: TriageState) -> dict[str, Any]:
             )
         }
 
+    retriever = runbooks or InMemoryRunbooks()
+    try:
+        drift_blocked, drift_reason, drift_note = await _check_chunk_drift(
+            state, retriever
+        )
+    except Exception as exc:
+        reason = (
+            f"Unable to re-verify pinned runbook chunk '{state.get('chunk_id')}': {exc}"
+        )
+        logger.warning("Runbook drift re-verification failed closed: %s", reason)
+        return {
+            "execution_result": f"Aborted: {reason} Trigger a fresh /triage run.",
+            "execution_aborted": True,
+            "drift_reason": reason,
+        }
+
+    if drift_blocked:
+        logger.warning("Remediation aborted due to runbook drift: %s", drift_reason)
+        return {
+            "execution_result": f"Aborted: {drift_reason} Trigger a fresh /triage run.",
+            "execution_aborted": True,
+            "drift_reason": drift_reason,
+        }
+
     async with _open_mcp_tools() as tools:
+        logs_tool = tools.get("get_service_logs")
+        if logs_tool is not None:
+            raw_logs = await asyncio.wait_for(
+                logs_tool.ainvoke({"service_name": target_service}),
+                timeout=MCP_TOOL_TIMEOUT_SECONDS,
+            )
+            live_logs = _extract_mcp_text(raw_logs)
+            if _service_already_recovered(live_logs):
+                reason = (
+                    f"Live service '{target_service}' appears to have recovered "
+                    "while awaiting approval; the anomaly is no longer active."
+                )
+                logger.warning("Remediation aborted: %s", reason)
+                return {
+                    "execution_result": (
+                        f"Aborted: {reason} Trigger a fresh /triage run."
+                    ),
+                    "execution_aborted": True,
+                    "drift_reason": reason,
+                }
+
         restart_tool = tools["restart_worker"]
         raw_result = await asyncio.wait_for(
             restart_tool.ainvoke({"service_name": target_service}),
             timeout=MCP_TOOL_TIMEOUT_SECONDS,
         )
-    return {"execution_result": _extract_mcp_text(raw_result)}
+
+    execution_result = _extract_mcp_text(raw_result)
+    if drift_note:
+        execution_result = (
+            f"Minor runbook drift allowed: {drift_note}. {execution_result}"
+        )
+    return {
+        "execution_result": execution_result,
+        "execution_aborted": False,
+        "drift_reason": drift_note,
+    }
 
 
 def build_graph(
@@ -510,11 +716,14 @@ def build_graph(
     async def _approval_gate(state: TriageState) -> dict[str, Any]:
         return await approval_gate_node(state, audit)
 
+    async def _execute(state: TriageState) -> dict[str, Any]:
+        return await execute_node(state, retriever)
+
     builder = StateGraph(TriageState)
     builder.add_node("triage", _triage)
     builder.add_node("proposal", proposal_node)
     builder.add_node("approval_gate", _approval_gate)
-    builder.add_node("execute", execute_node)
+    builder.add_node("execute", _execute)
 
     builder.add_edge(START, "triage")
     builder.add_edge("triage", "proposal")

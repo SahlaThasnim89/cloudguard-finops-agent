@@ -238,6 +238,8 @@ class RunbookRetriever(Protocol):
 
     async def retrieve(self, query: str) -> RunbookMatch: ...
 
+    async def get_chunk(self, chunk_id: str) -> RunbookMatch | None: ...
+
 
 class InMemoryRunbooks:
     """Deterministic keyword-only fallback used when DATABASE_URL is unset."""
@@ -245,6 +247,25 @@ class InMemoryRunbooks:
     def __init__(self, entries: Sequence[Runbook] = DEFAULT_RUNBOOKS) -> None:
         self._entries = tuple(entries)
         self._chunks = build_runbook_chunks(self._entries)
+
+    @staticmethod
+    def _match_from_chunk(chunk: RunbookChunk) -> RunbookMatch:
+        last_verified_at = (
+            datetime.now(timezone.utc)
+            - timedelta(days=chunk.last_verified_days_ago)
+        ).isoformat()
+        return RunbookMatch(
+            runbook_id=chunk.runbook_id,
+            chunk_id=chunk.chunk_id,
+            title=chunk.title,
+            content=chunk.content,
+            service_tag=chunk.service_tag,
+            version=chunk.version,
+            max_age_days=chunk.max_age_days,
+            change_type=chunk.change_type,
+            content_hash=chunk.content_hash,
+            last_verified_at=last_verified_at,
+        )
 
     async def retrieve(self, query: str) -> RunbookMatch:
         entry, _ = best_keyword_match(query, self._entries)
@@ -282,16 +303,10 @@ class InMemoryRunbooks:
             if hits > best_hits:
                 best_hits = hits
                 best_index = index
-        chunk = chunks[best_index]
-        return RunbookMatch(
-            runbook_id=entry.id,
-            chunk_id=chunk.chunk_id,
-            title=chunk.title,
-            content=chunk.content,
-            service_tag=chunk.service_tag,
-            version=chunk.version,
-            max_age_days=chunk.max_age_days,
-            change_type=chunk.change_type,
-            content_hash=chunk.content_hash,
-            last_verified_at=last_verified_at,
-        )
+        return self._match_from_chunk(chunks[best_index])
+
+    async def get_chunk(self, chunk_id: str) -> RunbookMatch | None:
+        for chunk in self._chunks:
+            if chunk.chunk_id == chunk_id:
+                return self._match_from_chunk(chunk)
+        return None

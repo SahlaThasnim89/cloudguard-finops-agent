@@ -9,15 +9,18 @@ These tests exercise the FastAPI endpoints through TestClient with:
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, Callable
 
 import pytest
 from fastapi.testclient import TestClient
 
 import app.agent as agent_module
 import app.main as main_module
+from app.runbooks import InMemoryRunbooks
 
 API_KEY = "test-cloudguard-key"
 AUTH_HEADERS = {"X-API-Key": API_KEY}
@@ -111,6 +114,32 @@ def _start_triage(client: TestClient, alert: str = DEFAULT_ALERT) -> dict[str, A
     response = client.post("/triage", headers=AUTH_HEADERS, json={"alert": alert})
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def _simulate_chunk_update(
+    monkeypatch: pytest.MonkeyPatch,
+    transform: Callable[[str], str],
+    change_type: str = "minor",
+) -> None:
+    """Patch get_chunk so the pinned chunk appears edited after triage."""
+    original_get_chunk = InMemoryRunbooks.get_chunk
+
+    async def drifted_get_chunk(
+        self: InMemoryRunbooks, chunk_id: str
+    ) -> Any:
+        match = await original_get_chunk(self, chunk_id)
+        if match is None:
+            return None
+        new_content = transform(match.content)
+        return replace(
+            match,
+            content=new_content,
+            content_hash=hashlib.sha256(new_content.encode("utf-8")).hexdigest(),
+            version=(match.version or 1) + 1,
+            change_type=change_type,
+        )
+
+    monkeypatch.setattr(InMemoryRunbooks, "get_chunk", drifted_get_chunk)
 
 
 def test_triage_pauses_at_interrupt_with_runbook_and_expiry(client: TestClient) -> None:
@@ -252,6 +281,111 @@ def test_reject_skips_mcp_and_logs_rejected(
     assert audit["decision"] == "rejected"
     assert audit["approver_id"] == APPROVER_ID
     assert audit["execution_result"] == "Remediation rejected by operator"
+
+
+def test_minor_chunk_typo_drift_allows_execution(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    _simulate_chunk_update(
+        monkeypatch,
+        lambda content: content.replace("throttle-aware", "throttle aware"),
+        change_type="minor",
+    )
+    data = _start_triage(client)
+
+    response = client.post(
+        "/triage/approve",
+        headers=APPROVER_HEADERS,
+        json={"thread_id": data["thread_id"], "approved": True},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["status"] == "completed"
+    assert "Minor runbook drift allowed" in body["execution_result"]
+    assert "Successfully restarted embedding-worker" in body["execution_result"]
+    assert body["drift_reason"]
+    assert "minor" in body["drift_reason"].lower()
+
+    restart_calls = [call for call in mcp_calls if call[0] == "restart_worker"]
+    assert len(restart_calls) == 1
+
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["decision"] == "approved"
+    assert audit["drift_reason"] == body["drift_reason"]
+    assert "Minor runbook drift allowed" in audit["execution_result"]
+
+
+def test_breaking_chunk_drift_blocks_execution_with_409(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    _simulate_chunk_update(
+        monkeypatch,
+        lambda content: content.replace("base=2s, max=60s", "base=5s, max=60s").replace(
+            "restart_worker", "delete_worker"
+        ),
+        change_type="minor",
+    )
+    data = _start_triage(client)
+
+    response = client.post(
+        "/triage/approve",
+        headers=APPROVER_HEADERS,
+        json={"thread_id": data["thread_id"], "approved": True},
+    )
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body["status"] == "aborted_drift"
+    assert body["drift_reason"]
+    assert "breaking" in body["drift_reason"].lower()
+    assert "Trigger a fresh /triage run" in body["execution_result"]
+    assert "numeric thresholds" in body["drift_reason"]
+    assert "CLI/tool commands" in body["drift_reason"]
+
+    assert not [call for call in mcp_calls if call[0] == "restart_worker"]
+
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["decision"] == "approved"
+    assert audit["drift_reason"] == body["drift_reason"]
+    assert audit["execution_result"].startswith("Aborted:")
+
+
+def test_recovered_service_aborts_execution_with_409(
+    client: TestClient,
+    mcp_state: dict[str, Any],
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    data = _start_triage(client)
+    mcp_state["logs"] = (
+        "[embedding-worker] INFO 2026-12-31T09:00:00Z service recovered, "
+        "all clear, no errors detected"
+    )
+
+    response = client.post(
+        "/triage/approve",
+        headers=APPROVER_HEADERS,
+        json={"thread_id": data["thread_id"], "approved": True},
+    )
+    assert response.status_code == 409, response.text
+    body = response.json()
+    assert body["status"] == "aborted_drift"
+    assert "recovered" in body["drift_reason"].lower()
+    assert "Trigger a fresh /triage run" in body["execution_result"]
+
+    assert not [call for call in mcp_calls if call[0] == "restart_worker"]
+
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["drift_reason"] == body["drift_reason"]
+    assert audit["execution_result"].startswith("Aborted:")
 
 
 def test_expired_approval_returns_410_gone(

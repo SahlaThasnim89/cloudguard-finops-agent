@@ -201,7 +201,8 @@ class Database:
                         staleness_warning TEXT,
                         runbook_version INT,
                         runbook_content_hash TEXT,
-                        last_verified_at TIMESTAMPTZ
+                        last_verified_at TIMESTAMPTZ,
+                        drift_reason TEXT
                     )
                     """
                 )
@@ -225,6 +226,10 @@ class Database:
                 await cur.execute(
                     "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
                     "last_verified_at TIMESTAMPTZ"
+                )
+                await cur.execute(
+                    "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
+                    "drift_reason TEXT"
                 )
                 await cur.execute(
                     "CREATE INDEX IF NOT EXISTS approval_audit_logs_decision_idx "
@@ -380,6 +385,39 @@ class Database:
             last_verified_at=last_verified_at,
         )
 
+    async def get_chunk(self, chunk_id: str) -> RunbookMatch | None:
+        """Fetch the current state of a specific runbook chunk by its chunk_id."""
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT runbook_id, chunk_id, title, content, service_tag,
+                           version, max_age_days, change_type, content_hash,
+                           last_verified_at
+                    FROM runbook_chunks
+                    WHERE chunk_id = %s
+                    """,
+                    (chunk_id,),
+                )
+                row = await cur.fetchone()
+        if row is None:
+            return None
+        last_verified_at = row["last_verified_at"]
+        if isinstance(last_verified_at, datetime):
+            last_verified_at = last_verified_at.isoformat()
+        return RunbookMatch(
+            runbook_id=row["runbook_id"],
+            chunk_id=row["chunk_id"],
+            title=row["title"],
+            content=row["content"],
+            service_tag=row["service_tag"],
+            version=row["version"],
+            max_age_days=row["max_age_days"],
+            change_type=row["change_type"],
+            content_hash=row["content_hash"],
+            last_verified_at=last_verified_at,
+        )
+
     async def record_pending(
         self,
         *,
@@ -447,6 +485,7 @@ class Database:
         decision: str,
         approver_id: str,
         execution_result: str | None,
+        drift_reason: str | None = None,
     ) -> bool:
         """Finalize a pending audit row exactly once. Returns True if updated."""
         if decision not in {"approved", "rejected", "expired"}:
@@ -459,11 +498,18 @@ class Database:
                     SET decision = %s,
                         approver_id = %s,
                         execution_result = %s,
+                        drift_reason = %s,
                         decided_at = now()
                     WHERE thread_id = %s
                       AND decision = 'pending'
                     """,
-                    (decision, approver_id, execution_result, thread_id),
+                    (
+                        decision,
+                        approver_id,
+                        execution_result,
+                        drift_reason,
+                        thread_id,
+                    ),
                 )
                 return cur.rowcount > 0
 
@@ -478,7 +524,7 @@ class Database:
                            target_service, proposed_action, decision, approver_id,
                            expires_at, execution_result, created_at, decided_at,
                            runbook_is_stale, staleness_warning, runbook_version,
-                           runbook_content_hash, last_verified_at
+                           runbook_content_hash, last_verified_at, drift_reason
                     FROM approval_audit_logs
                     WHERE thread_id = %s
                     """,
@@ -570,6 +616,7 @@ class InMemoryApprovalAudit:
             "runbook_version": runbook_version,
             "runbook_content_hash": runbook_content_hash,
             "last_verified_at": last_verified_at,
+            "drift_reason": None,
         }
 
     async def record_decision(
@@ -579,6 +626,7 @@ class InMemoryApprovalAudit:
         decision: str,
         approver_id: str,
         execution_result: str | None,
+        drift_reason: str | None = None,
     ) -> bool:
         if decision not in {"approved", "rejected", "expired"}:
             raise ValueError(f"Unsupported audit decision: {decision!r}")
@@ -588,6 +636,7 @@ class InMemoryApprovalAudit:
         row["decision"] = decision
         row["approver_id"] = approver_id
         row["execution_result"] = execution_result
+        row["drift_reason"] = drift_reason
         row["decided_at"] = datetime.now(timezone.utc).isoformat()
         return True
 

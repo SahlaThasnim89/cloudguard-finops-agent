@@ -14,6 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request, Security
+from fastapi.responses import JSONResponse
 from fastapi.security import APIKeyHeader
 from langgraph.types import Command
 from pydantic import BaseModel, Field
@@ -133,9 +134,10 @@ class ApprovalResponse(BaseModel):
     """Response returned after resuming the triage workflow."""
 
     thread_id: str
-    status: Literal["completed", "rejected"]
+    status: Literal["completed", "rejected", "aborted_drift"]
     approved: bool
     execution_result: str
+    drift_reason: str | None = None
 
 
 class AuditEntry(BaseModel):
@@ -161,6 +163,7 @@ class AuditEntry(BaseModel):
     approver_id: str | None = None
     expires_at: str
     execution_result: str | None = None
+    drift_reason: str | None = None
     created_at: str
     decided_at: str | None = None
 
@@ -214,6 +217,7 @@ async def _finalize_audit(
     decision: str,
     approver_id: str,
     execution_result: str | None,
+    drift_reason: str | None = None,
 ) -> None:
     """Record the final audit decision without masking an already-executed action."""
     try:
@@ -222,6 +226,7 @@ async def _finalize_audit(
             decision=decision,
             approver_id=approver_id,
             execution_result=execution_result,
+            drift_reason=drift_reason,
         )
         if not updated:
             logger.warning(
@@ -295,13 +300,19 @@ async def start_triage(
     "/triage/approve",
     response_model=ApprovalResponse,
     dependencies=[Depends(require_api_key)],
+    responses={
+        409: {
+            "model": ApprovalResponse,
+            "description": "Action aborted due to runbook drift or recovered service",
+        }
+    },
 )
 async def approve_triage(
     request: Request,
     payload: ApprovalRequest,
     approver_id: str = Depends(require_approver_id),
-) -> ApprovalResponse:
-    """Resume an interrupted thread; reject expired approvals with HTTP 410."""
+) -> Any:
+    """Resume an interrupted thread; reject expired approvals (410) or drift (409)."""
     runtime = _runtime(request)
     config = {"configurable": {"thread_id": payload.thread_id}}
     snapshot = await runtime.graph.aget_state(config)
@@ -328,7 +339,13 @@ async def approve_triage(
 
     result = await runtime.graph.ainvoke(Command(resume=payload.approved), config=config)
     approved = bool(result.get("approved", False))
-    status: Literal["completed", "rejected"] = "completed" if approved else "rejected"
+    execution_aborted = bool(result.get("execution_aborted", False))
+    drift_reason = result.get("drift_reason")
+
+    if execution_aborted:
+        status: Literal["completed", "rejected", "aborted_drift"] = "aborted_drift"
+    else:
+        status = "completed" if approved else "rejected"
     decision = "approved" if approved else "rejected"
     execution_result = result.get("execution_result", "")
 
@@ -338,14 +355,19 @@ async def approve_triage(
         decision=decision,
         approver_id=approver_id,
         execution_result=execution_result,
+        drift_reason=drift_reason,
     )
 
-    return ApprovalResponse(
+    response = ApprovalResponse(
         thread_id=payload.thread_id,
         status=status,
         approved=approved,
         execution_result=execution_result,
+        drift_reason=drift_reason,
     )
+    if execution_aborted:
+        return JSONResponse(status_code=409, content=response.model_dump())
+    return response
 
 
 @app.get(
