@@ -1,0 +1,455 @@
+"""PostgreSQL + pgvector persistence layer for CloudGuard AI.
+
+This module owns everything that touches the database when ``DATABASE_URL`` is
+configured:
+
+* the async psycopg pool and LangGraph ``AsyncPostgresSaver`` checkpointer
+* the ``runbook_chunks`` table with 384-dim fastembed embeddings + HNSW index
+* the immutable ``approval_audit_logs`` table
+
+It also provides ``InMemoryApprovalAudit`` so the in-memory runtime (used only
+when ``DATABASE_URL`` is unset) exposes the same audit behavior deterministically.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+from datetime import datetime, timezone
+from typing import Any, Sequence
+
+from psycopg.rows import dict_row
+from psycopg_pool import AsyncConnectionPool
+
+from app.runbooks import (
+    DEFAULT_RUNBOOKS,
+    NO_MATCH,
+    RunbookMatch,
+    build_runbook_chunks,
+)
+
+logger = logging.getLogger(__name__)
+
+EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
+EMBEDDING_DIMENSION = 384
+
+
+def _vector_literal(vector: Sequence[float]) -> str:
+    """Format an embedding as a pgvector text literal for casting to ::vector."""
+    return "[" + ",".join(f"{float(value):.8f}" for value in vector) + "]"
+
+
+class FastEmbedder:
+    """Local embedding model (BAAI/bge-small-en-v1.5, 384 dims, no API keys)."""
+
+    def __init__(self, model_name: str = EMBEDDING_MODEL_NAME) -> None:
+        from fastembed import TextEmbedding
+
+        self._model = TextEmbedding(model_name=model_name)
+
+    def embed_query(self, query: str) -> list[float]:
+        vector = next(iter(self._model.query_embed([query])))
+        return [float(value) for value in vector]
+
+    def embed_passages(self, texts: Sequence[str]) -> list[list[float]]:
+        if not texts:
+            return []
+        return [
+            [float(value) for value in vector]
+            for vector in self._model.passage_embed(list(texts))
+        ]
+
+
+class Database:
+    """Async PostgreSQL/pgvector runtime for checkpoints, runbooks, and audit."""
+
+    def __init__(
+        self,
+        pool: AsyncConnectionPool,
+        checkpointer: Any,
+        embedder: FastEmbedder,
+    ) -> None:
+        self.pool = pool
+        self.checkpointer = checkpointer
+        self._embedder = embedder
+
+    @classmethod
+    async def connect(cls, database_url: str) -> "Database":
+        """Open the pool, initialize the checkpointer, and set up schema/seed data."""
+        from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
+
+        pool = AsyncConnectionPool(
+            conninfo=database_url,
+            min_size=1,
+            max_size=5,
+            open=False,
+            kwargs={
+                "autocommit": True,
+                "prepare_threshold": 0,
+                "row_factory": dict_row,
+            },
+        )
+        await pool.open(wait=True, timeout=15)
+        try:
+            checkpointer = AsyncPostgresSaver(pool)
+            await checkpointer.setup()
+
+            embedder = await asyncio.to_thread(FastEmbedder)
+            database = cls(pool=pool, checkpointer=checkpointer, embedder=embedder)
+            await database.setup_schema()
+            await database.seed_runbook_chunks()
+            logger.info(
+                "PostgreSQL runtime ready (AsyncPostgresSaver, pgvector %s-dim, audit log).",
+                EMBEDDING_DIMENSION,
+            )
+            return database
+        except Exception:
+            await pool.close()
+            raise
+
+    async def close(self) -> None:
+        await self.pool.close()
+
+    async def setup_schema(self) -> None:
+        """Idempotently create pgvector tables, indexes, and audit immutability trigger."""
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("CREATE EXTENSION IF NOT EXISTS vector")
+                await cur.execute(
+                    f"""
+                    CREATE TABLE IF NOT EXISTS runbook_chunks (
+                        id BIGSERIAL PRIMARY KEY,
+                        runbook_id TEXT NOT NULL,
+                        chunk_id TEXT NOT NULL UNIQUE,
+                        title TEXT NOT NULL,
+                        service_tag TEXT NOT NULL,
+                        content TEXT NOT NULL,
+                        embedding vector({EMBEDDING_DIMENSION}) NOT NULL,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+                    )
+                    """
+                )
+                await cur.execute(
+                    """
+                    CREATE INDEX IF NOT EXISTS runbook_chunks_embedding_hnsw_idx
+                    ON runbook_chunks USING hnsw (embedding vector_cosine_ops)
+                    """
+                )
+                await cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS approval_audit_logs (
+                        id BIGSERIAL PRIMARY KEY,
+                        thread_id TEXT NOT NULL UNIQUE,
+                        alert TEXT NOT NULL,
+                        cost_data JSONB,
+                        logs_snapshot TEXT,
+                        runbook_id TEXT,
+                        chunk_id TEXT,
+                        runbook_passage TEXT,
+                        root_cause TEXT,
+                        target_service TEXT,
+                        proposed_action TEXT,
+                        decision TEXT NOT NULL DEFAULT 'pending'
+                            CHECK (decision IN ('pending', 'approved', 'rejected', 'expired')),
+                        approver_id TEXT,
+                        expires_at TIMESTAMPTZ NOT NULL,
+                        execution_result TEXT,
+                        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+                        decided_at TIMESTAMPTZ
+                    )
+                    """
+                )
+                await cur.execute(
+                    "CREATE INDEX IF NOT EXISTS approval_audit_logs_decision_idx "
+                    "ON approval_audit_logs (decision)"
+                )
+                await cur.execute(
+                    """
+                    CREATE OR REPLACE FUNCTION enforce_approval_audit_logs_immutability()
+                    RETURNS TRIGGER AS $$
+                    BEGIN
+                        IF TG_OP = 'DELETE' THEN
+                            RAISE EXCEPTION 'approval_audit_logs rows are immutable and cannot be deleted';
+                        END IF;
+                        IF OLD.decision <> 'pending' THEN
+                            RAISE EXCEPTION 'approval_audit_logs row is finalized and immutable';
+                        END IF;
+                        IF NEW.id IS DISTINCT FROM OLD.id
+                            OR NEW.thread_id IS DISTINCT FROM OLD.thread_id
+                            OR NEW.alert IS DISTINCT FROM OLD.alert
+                            OR NEW.cost_data IS DISTINCT FROM OLD.cost_data
+                            OR NEW.logs_snapshot IS DISTINCT FROM OLD.logs_snapshot
+                            OR NEW.runbook_id IS DISTINCT FROM OLD.runbook_id
+                            OR NEW.chunk_id IS DISTINCT FROM OLD.chunk_id
+                            OR NEW.runbook_passage IS DISTINCT FROM OLD.runbook_passage
+                            OR NEW.root_cause IS DISTINCT FROM OLD.root_cause
+                            OR NEW.target_service IS DISTINCT FROM OLD.target_service
+                            OR NEW.proposed_action IS DISTINCT FROM OLD.proposed_action
+                            OR NEW.expires_at IS DISTINCT FROM OLD.expires_at
+                            OR NEW.created_at IS DISTINCT FROM OLD.created_at
+                            OR NEW.decision NOT IN ('approved', 'rejected', 'expired')
+                        THEN
+                            RAISE EXCEPTION 'approval_audit_logs only allows a one-time pending-to-final decision';
+                        END IF;
+                        IF NEW.decided_at IS NULL THEN
+                            NEW.decided_at := now();
+                        END IF;
+                        RETURN NEW;
+                    END;
+                    $$ LANGUAGE plpgsql
+                    """
+                )
+                await cur.execute(
+                    "DROP TRIGGER IF EXISTS approval_audit_logs_immutable "
+                    "ON approval_audit_logs"
+                )
+                await cur.execute(
+                    """
+                    CREATE TRIGGER approval_audit_logs_immutable
+                    BEFORE UPDATE OR DELETE ON approval_audit_logs
+                    FOR EACH ROW EXECUTE FUNCTION enforce_approval_audit_logs_immutability()
+                    """
+                )
+
+    async def seed_runbook_chunks(self) -> None:
+        """Idempotently chunk, embed, and upsert runbooks into ``runbook_chunks``."""
+        chunks = build_runbook_chunks(DEFAULT_RUNBOOKS)
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute("SELECT chunk_id, content FROM runbook_chunks")
+                existing = {row["chunk_id"]: row["content"] for row in await cur.fetchall()}
+
+        changed = [chunk for chunk in chunks if existing.get(chunk.chunk_id) != chunk.content]
+        if not changed:
+            return
+
+        vectors = await asyncio.to_thread(
+            self._embedder.embed_passages,
+            [chunk.embedding_text() for chunk in changed],
+        )
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                for chunk, vector in zip(changed, vectors, strict=True):
+                    await cur.execute(
+                        """
+                        INSERT INTO runbook_chunks (
+                            runbook_id, chunk_id, title, service_tag, content, embedding
+                        )
+                        VALUES (%s, %s, %s, %s, %s, %s::vector)
+                        ON CONFLICT (chunk_id) DO UPDATE SET
+                            runbook_id = EXCLUDED.runbook_id,
+                            title = EXCLUDED.title,
+                            service_tag = EXCLUDED.service_tag,
+                            content = EXCLUDED.content,
+                            embedding = EXCLUDED.embedding
+                        """,
+                        (
+                            chunk.runbook_id,
+                            chunk.chunk_id,
+                            chunk.title,
+                            chunk.service_tag,
+                            chunk.content,
+                            _vector_literal(vector),
+                        ),
+                    )
+        logger.info("Seeded/updated %d runbook chunk(s).", len(changed))
+
+    async def retrieve(self, query: str) -> RunbookMatch:
+        """Return the nearest runbook chunk by pgvector cosine similarity."""
+        query_vector = await asyncio.to_thread(self._embedder.embed_query, query)
+        vector_literal = _vector_literal(query_vector)
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT runbook_id, chunk_id, title, content,
+                           1 - (embedding <=> %s::vector) AS similarity
+                    FROM runbook_chunks
+                    ORDER BY embedding <=> %s::vector
+                    LIMIT 1
+                    """,
+                    (vector_literal, vector_literal),
+                )
+                row = await cur.fetchone()
+
+        if row is None:
+            return NO_MATCH
+
+        similarity = float(row["similarity"])
+        logger.info(
+            "Runbook match: %s / %s (cosine similarity %.3f)",
+            row["runbook_id"],
+            row["chunk_id"],
+            similarity,
+        )
+        return RunbookMatch(
+            runbook_id=row["runbook_id"],
+            chunk_id=row["chunk_id"],
+            title=row["title"],
+            content=row["content"],
+            similarity=similarity,
+        )
+
+    async def record_pending(
+        self,
+        *,
+        thread_id: str,
+        alert: str,
+        cost_data: dict[str, Any] | None,
+        logs_snapshot: str | None,
+        runbook_id: str | None,
+        chunk_id: str | None,
+        runbook_passage: str | None,
+        root_cause: str | None,
+        target_service: str | None,
+        proposed_action: str | None,
+        expires_at: str,
+    ) -> None:
+        """Insert a pending audit row; idempotent because the graph node reruns on resume."""
+        cost_json = json.dumps(cost_data) if cost_data is not None else None
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    INSERT INTO approval_audit_logs (
+                        thread_id, alert, cost_data, logs_snapshot, runbook_id,
+                        chunk_id, runbook_passage, root_cause, target_service,
+                        proposed_action, decision, expires_at
+                    )
+                    VALUES (%s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s, 'pending', %s::timestamptz)
+                    ON CONFLICT (thread_id) DO NOTHING
+                    """,
+                    (
+                        thread_id,
+                        alert,
+                        cost_json,
+                        logs_snapshot,
+                        runbook_id,
+                        chunk_id,
+                        runbook_passage,
+                        root_cause,
+                        target_service,
+                        proposed_action,
+                        expires_at,
+                    ),
+                )
+
+    async def record_decision(
+        self,
+        *,
+        thread_id: str,
+        decision: str,
+        approver_id: str,
+        execution_result: str | None,
+    ) -> bool:
+        """Finalize a pending audit row exactly once. Returns True if updated."""
+        if decision not in {"approved", "rejected", "expired"}:
+            raise ValueError(f"Unsupported audit decision: {decision!r}")
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE approval_audit_logs
+                    SET decision = %s,
+                        approver_id = %s,
+                        execution_result = %s,
+                        decided_at = now()
+                    WHERE thread_id = %s
+                      AND decision = 'pending'
+                    """,
+                    (decision, approver_id, execution_result, thread_id),
+                )
+                return cur.rowcount > 0
+
+    async def get_approval(self, thread_id: str) -> dict[str, Any] | None:
+        """Fetch the approval audit record for a thread."""
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    SELECT id, thread_id, alert, cost_data, logs_snapshot,
+                           runbook_id, chunk_id, runbook_passage, root_cause,
+                           target_service, proposed_action, decision, approver_id,
+                           expires_at, execution_result, created_at, decided_at
+                    FROM approval_audit_logs
+                    WHERE thread_id = %s
+                    """,
+                    (thread_id,),
+                )
+                row = await cur.fetchone()
+        if row is None:
+            return None
+        entry = dict(row)
+        for key in ("expires_at", "created_at", "decided_at"):
+            value = entry.get(key)
+            if isinstance(value, datetime):
+                entry[key] = value.isoformat()
+        return entry
+
+
+class InMemoryApprovalAudit:
+    """Deterministic in-memory audit fallback when DATABASE_URL is unset."""
+
+    def __init__(self) -> None:
+        self._rows: dict[str, dict[str, Any]] = {}
+
+    async def record_pending(
+        self,
+        *,
+        thread_id: str,
+        alert: str,
+        cost_data: dict[str, Any] | None,
+        logs_snapshot: str | None,
+        runbook_id: str | None,
+        chunk_id: str | None,
+        runbook_passage: str | None,
+        root_cause: str | None,
+        target_service: str | None,
+        proposed_action: str | None,
+        expires_at: str,
+    ) -> None:
+        if thread_id in self._rows:
+            return
+        self._rows[thread_id] = {
+            "id": len(self._rows) + 1,
+            "thread_id": thread_id,
+            "alert": alert,
+            "cost_data": cost_data,
+            "logs_snapshot": logs_snapshot,
+            "runbook_id": runbook_id,
+            "chunk_id": chunk_id,
+            "runbook_passage": runbook_passage,
+            "root_cause": root_cause,
+            "target_service": target_service,
+            "proposed_action": proposed_action,
+            "decision": "pending",
+            "approver_id": None,
+            "expires_at": expires_at,
+            "execution_result": None,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+            "decided_at": None,
+        }
+
+    async def record_decision(
+        self,
+        *,
+        thread_id: str,
+        decision: str,
+        approver_id: str,
+        execution_result: str | None,
+    ) -> bool:
+        if decision not in {"approved", "rejected", "expired"}:
+            raise ValueError(f"Unsupported audit decision: {decision!r}")
+        row = self._rows.get(thread_id)
+        if row is None or row["decision"] != "pending":
+            return False
+        row["decision"] = decision
+        row["approver_id"] = approver_id
+        row["execution_result"] = execution_result
+        row["decided_at"] = datetime.now(timezone.utc).isoformat()
+        return True
+
+    async def get_approval(self, thread_id: str) -> dict[str, Any] | None:
+        row = self._rows.get(thread_id)
+        return dict(row) if row is not None else None

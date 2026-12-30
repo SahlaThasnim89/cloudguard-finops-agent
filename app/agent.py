@@ -16,10 +16,9 @@ import re
 import sys
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
 from typing import Any, NotRequired, TypedDict
 
-from dotenv import load_dotenv
 from langchain_core.messages import HumanMessage, SystemMessage
 from langchain_core.tools import BaseTool
 from langchain_mcp_adapters.client import MultiServerMCPClient
@@ -30,27 +29,40 @@ from langgraph.graph import END, START, StateGraph
 from langgraph.types import interrupt
 from pydantic import BaseModel, Field
 
+from app.config import PROJECT_ROOT, get_approval_ttl_hours, is_valid_api_key, load_env
+from app.runbooks import InMemoryRunbooks, RunbookRetriever
+
 logger = logging.getLogger(__name__)
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
 MCP_SERVER_NAME = "cloudguard"
 MCP_TOOL_TIMEOUT_SECONDS = 15.0
 
-load_dotenv(PROJECT_ROOT / ".env")
+load_env()
 
 
 class TriageState(TypedDict):
     """Shared state passed across the CloudGuard triage workflow nodes."""
 
     alert: str
+    thread_id: NotRequired[str]
     cost_data: NotRequired[dict[str, Any]]
     logs: NotRequired[str]
-    runbook_guidance: NotRequired[str]
+    runbook_id: NotRequired[str | None]
+    chunk_id: NotRequired[str | None]
+    runbook_passage: NotRequired[str]
+    expires_at: NotRequired[str]
     root_cause: NotRequired[str]
     target_service: NotRequired[str]
     proposed_action: NotRequired[str]
     approved: NotRequired[bool | None]
     execution_result: NotRequired[str]
+
+
+def compute_expires_at() -> str:
+    """Return the ISO-8601 UTC expiry timestamp for a new approval request."""
+    return (
+        datetime.now(timezone.utc) + timedelta(hours=get_approval_ttl_hours())
+    ).isoformat()
 
 
 class RemediationProposal(BaseModel):
@@ -67,94 +79,26 @@ class RemediationProposal(BaseModel):
     )
 
 
-# In-memory runbook knowledge store (replaces pgvector RAG in local/dev mode).
-RUNBOOK_STORE: list[dict[str, Any]] = [
-    {
-        "id": "RB-429-RETRY-LOOP",
-        "title": "AWS Bedrock / LLM API HTTP 429 Tight Retry Loop",
-        "keywords": (
-            "429",
-            "too many requests",
-            "throttle",
-            "quota",
-            "retry loop",
-            "backoff",
-            "jitter",
-            "bedrock",
-            "embedding-worker",
-        ),
-        "guidance": (
-            "Runbook RB-429-RETRY-LOOP: When embedding or inference workers hit HTTP 429 "
-            "Too Many Requests without exponential backoff/jitter, tight retry loops "
-            "amplify token/request spend and saturate Bedrock/API quotas. "
-            "Mitigation: Call `restart_worker` on the affected worker service to "
-            "reschedule the pod with exponential backoff (base=2s, max=60s, jitter=true) "
-            "and throttle-aware rate limiting enabled."
-        ),
-    },
-    {
-        "id": "RB-EC2-AUTOSCALE-RUNAWAY",
-        "title": "Runaway EC2 / Worker Autoscaling Spike",
-        "keywords": (
-            "autoscaling",
-            "scale out",
-            "ec2",
-            "cpu",
-            "queue depth",
-            "dead letter",
-        ),
-        "guidance": (
-            "Runbook RB-EC2-AUTOSCALE-RUNAWAY: Inspect dead-letter queue buildup and "
-            "cap max replica count before restarting unhealthy worker tasks."
-        ),
-    },
-    {
-        "id": "RB-OOM-CRASHLOOP",
-        "title": "Worker OOMKilled / Memory Leak CrashLoop",
-        "keywords": (
-            "oom",
-            "out of memory",
-            "exit code 137",
-            "crashloop",
-            "memory",
-        ),
-        "guidance": (
-            "Runbook RB-OOM-CRASHLOOP: Reduce batch size, verify memory limits, and "
-            "restart the affected worker pod to clear leaked buffers."
-        ),
-    },
-]
+def _mcp_server_command() -> str:
+    """Return the interpreter/command used to launch the MCP server subprocess.
 
-
-def _retrieve_runbook_guidance(query: str) -> str:
-    """Return the highest-scoring runbook guidance matching the incident query."""
-    normalized = query.lower()
-    best_entry: dict[str, Any] | None = None
-    best_score = 0
-
-    for entry in RUNBOOK_STORE:
-        score = sum(1 for kw in entry["keywords"] if kw in normalized)
-        if score > best_score:
-            best_score = score
-            best_entry = entry
-
-    if best_entry is None:
-        return (
-            "No exact runbook match found. Follow standard incident protocol: "
-            "verify telemetry, isolate the failing service, and obtain operator approval "
-            "before restarting workloads."
-        )
-    return str(best_entry["guidance"])
+    ``MCP_SERVER_COMMAND=python`` from .env.example resolves to whatever
+    ``python`` is on PATH, which may lack the project's dependencies. Default to
+    the current interpreter in that case; an explicit custom command is honored.
+    """
+    configured = (os.getenv("MCP_SERVER_COMMAND") or "").strip()
+    if not configured or configured.lower() in {"python", "python3", "py"}:
+        return sys.executable
+    return configured
 
 
 def _create_mcp_client() -> MultiServerMCPClient:
     """Build a stdio MultiServerMCPClient targeting ``python -m app.mcp_server``."""
-    command = os.getenv("MCP_SERVER_COMMAND") or sys.executable
     return MultiServerMCPClient(
         {
             MCP_SERVER_NAME: {
                 "transport": "stdio",
-                "command": command,
+                "command": _mcp_server_command(),
                 "args": ["-m", "app.mcp_server"],
                 "cwd": str(PROJECT_ROOT),
             }
@@ -214,26 +158,16 @@ def _infer_service_name(alert: str, cost_data: dict[str, Any]) -> str:
     return "embedding-worker"
 
 
-def _is_valid_api_key(value: str | None) -> bool:
-    """Return True only when an API key is set and not an .env.example placeholder."""
-    if not value:
-        return False
-    stripped = value.strip()
-    if not stripped or "..." in stripped or stripped.startswith("your-"):
-        return False
-    return True
-
-
 def _get_structured_llm() -> Any | None:
     """Return a structured-output LLM client if a valid provider key is configured."""
-    load_dotenv(PROJECT_ROOT / ".env")
+    load_env()
     provider = (os.getenv("LLM_PROVIDER") or "").strip().lower()
     anthropic_key = os.getenv("ANTHROPIC_API_KEY")
     openai_key = os.getenv("OPENAI_API_KEY")
 
     use_anthropic = (
-        provider == "anthropic" and _is_valid_api_key(anthropic_key)
-    ) or (not provider and _is_valid_api_key(anthropic_key))
+        provider == "anthropic" and is_valid_api_key(anthropic_key)
+    ) or (not provider and is_valid_api_key(anthropic_key))
     if use_anthropic:
         from langchain_anthropic import ChatAnthropic
 
@@ -243,8 +177,8 @@ def _get_structured_llm() -> Any | None:
         )
 
     use_openai = (
-        provider == "openai" and _is_valid_api_key(openai_key)
-    ) or (not provider and _is_valid_api_key(openai_key))
+        provider == "openai" and is_valid_api_key(openai_key)
+    ) or (not provider and is_valid_api_key(openai_key))
     if use_openai:
         from langchain_openai import ChatOpenAI
 
@@ -299,7 +233,9 @@ def _deterministic_proposal(state: TriageState) -> RemediationProposal:
     )
 
 
-async def triage_node(state: TriageState) -> dict[str, Any]:
+async def triage_node(
+    state: TriageState, runbooks: RunbookRetriever
+) -> dict[str, Any]:
     """Gather cost spike telemetry, service logs via MCP, and matching runbook guidance."""
     alert = state["alert"]
     cost_data: dict[str, Any] = {}
@@ -328,12 +264,14 @@ async def triage_node(state: TriageState) -> dict[str, Any]:
             logs = f"ERROR: Failed to fetch service logs via MCP: {exc}"
 
     runbook_query = f"{alert}\n{cost_data.get('reason_hint', '')}\n{logs}"
-    runbook_guidance = _retrieve_runbook_guidance(runbook_query)
+    runbook_match = await runbooks.retrieve(runbook_query)
 
     return {
         "cost_data": cost_data,
         "logs": logs,
-        "runbook_guidance": runbook_guidance,
+        "runbook_id": runbook_match.runbook_id,
+        "chunk_id": runbook_match.chunk_id,
+        "runbook_passage": runbook_match.content,
     }
 
 
@@ -347,7 +285,7 @@ async def proposal_node(state: TriageState) -> dict[str, Any]:
             f"Alert: {state.get('alert', '')}\n\n"
             f"Cost Telemetry:\n{json.dumps(state.get('cost_data', {}), indent=2)}\n\n"
             f"Service Logs:\n{state.get('logs', '')}\n\n"
-            f"Runbook Guidance:\n{state.get('runbook_guidance', '')}"
+            f"Runbook Passage:\n{state.get('runbook_passage', '')}"
         )
         try:
             proposal = await structured_llm.ainvoke(
@@ -379,8 +317,31 @@ async def proposal_node(state: TriageState) -> dict[str, Any]:
     }
 
 
-def approval_gate_node(state: TriageState) -> dict[str, Any]:
-    """Pause execution via LangGraph interrupt() until an operator approves or rejects."""
+async def approval_gate_node(
+    state: TriageState, audit: Any | None = None
+) -> dict[str, Any]:
+    """Pause via interrupt() until an operator decision; persist pending audit row.
+
+    This node re-executes from the top when resumed via ``Command(resume=...)``,
+    so ``record_pending`` must be idempotent (UNIQUE thread_id + ON CONFLICT DO NOTHING).
+    """
+    expires_at = state.get("expires_at") or compute_expires_at()
+
+    if audit is not None:
+        await audit.record_pending(
+            thread_id=state.get("thread_id") or "unknown",
+            alert=state.get("alert", ""),
+            cost_data=state.get("cost_data") or {},
+            logs_snapshot=state.get("logs", ""),
+            runbook_id=state.get("runbook_id"),
+            chunk_id=state.get("chunk_id"),
+            runbook_passage=state.get("runbook_passage", ""),
+            root_cause=state.get("root_cause", ""),
+            target_service=state.get("target_service", ""),
+            proposed_action=state.get("proposed_action", ""),
+            expires_at=expires_at,
+        )
+
     decision = interrupt(
         {
             "message": "Operator approval required before running mutating remediation.",
@@ -388,6 +349,10 @@ def approval_gate_node(state: TriageState) -> dict[str, Any]:
             "root_cause": state.get("root_cause", ""),
             "proposed_action": state.get("proposed_action", ""),
             "cost_data": state.get("cost_data", {}),
+            "runbook_id": state.get("runbook_id"),
+            "chunk_id": state.get("chunk_id"),
+            "runbook_passage": state.get("runbook_passage", ""),
+            "expires_at": expires_at,
         }
     )
 
@@ -398,7 +363,7 @@ def approval_gate_node(state: TriageState) -> dict[str, Any]:
     else:
         approved = bool(decision)
 
-    return {"approved": approved}
+    return {"approved": approved, "expires_at": expires_at}
 
 
 async def execute_node(state: TriageState) -> dict[str, Any]:
@@ -418,12 +383,24 @@ async def execute_node(state: TriageState) -> dict[str, Any]:
     return {"execution_result": _extract_mcp_text(raw_result)}
 
 
-def build_graph(checkpointer: BaseCheckpointSaver[Any] | None = None):
+def build_graph(
+    checkpointer: BaseCheckpointSaver[Any] | None = None,
+    runbooks: RunbookRetriever | None = None,
+    audit: Any | None = None,
+):
     """Build and compile the CloudGuard AI triage StateGraph."""
+    retriever = runbooks or InMemoryRunbooks()
+
+    async def _triage(state: TriageState) -> dict[str, Any]:
+        return await triage_node(state, retriever)
+
+    async def _approval_gate(state: TriageState) -> dict[str, Any]:
+        return await approval_gate_node(state, audit)
+
     builder = StateGraph(TriageState)
-    builder.add_node("triage", triage_node)
+    builder.add_node("triage", _triage)
     builder.add_node("proposal", proposal_node)
-    builder.add_node("approval_gate", approval_gate_node)
+    builder.add_node("approval_gate", _approval_gate)
     builder.add_node("execute", execute_node)
 
     builder.add_edge(START, "triage")
@@ -435,26 +412,44 @@ def build_graph(checkpointer: BaseCheckpointSaver[Any] | None = None):
     return builder.compile(checkpointer=checkpointer or InMemorySaver())
 
 
-graph = build_graph()
-
-
 async def _smoke_test() -> None:
     """Run the triage graph up to the HITL interrupt pause and print state."""
-    config = {"configurable": {"thread_id": "smoke-test-1"}}
-    result = await graph.ainvoke(
-        {"alert": "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"},
-        config=config,
-    )
-    snapshot = await graph.aget_state(config)
+    import uuid
 
-    print("=== Graph Paused at Interrupt ===")
-    print("Next node(s):", snapshot.next)
-    print("Target service:", result.get("target_service"))
-    print("Root cause:", result.get("root_cause"))
-    print("Proposed action:", result.get("proposed_action"))
-    print("Runbook guidance:", result.get("runbook_guidance"))
-    print("Interrupt payload:", result.get("__interrupt__"))
+    from app.runtime import create_runtime
+
+    runtime = await create_runtime()
+    try:
+        thread_id = f"smoke-test-{uuid.uuid4()}"
+        config = {"configurable": {"thread_id": thread_id}}
+        result = await runtime.graph.ainvoke(
+            {
+                "alert": "Daily AWS Bedrock/EC2 spend jumped from $45 to $310",
+                "thread_id": thread_id,
+                "expires_at": compute_expires_at(),
+            },
+            config=config,
+        )
+        snapshot = await runtime.graph.aget_state(config)
+
+        print("=== Graph Paused at Interrupt ===")
+        print("Backend:", runtime.backend)
+        print("Next node(s):", snapshot.next)
+        print("Target service:", result.get("target_service"))
+        print("Root cause:", result.get("root_cause"))
+        print("Proposed action:", result.get("proposed_action"))
+        print("Runbook ID:", result.get("runbook_id"))
+        print("Chunk ID:", result.get("chunk_id"))
+        print("Runbook passage:", result.get("runbook_passage"))
+        print("Expires at:", result.get("expires_at"))
+        print("Interrupt payload:", result.get("__interrupt__"))
+    finally:
+        await runtime.aclose()
 
 
 if __name__ == "__main__":
-    asyncio.run(_smoke_test())
+    if sys.platform == "win32":
+        # psycopg async requires SelectorEventLoop; Windows defaults to Proactor.
+        asyncio.run(_smoke_test(), loop_factory=asyncio.SelectorEventLoop)
+    else:
+        asyncio.run(_smoke_test())
