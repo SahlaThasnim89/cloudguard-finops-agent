@@ -2,3 +2,13 @@
 **/__pycache__/
 .venv/
 .env
+.neon
+node_modules/
+
+# Local Neon CLI tooling (app uses DATABASE_URL / docker-compose)
+neon.ts
+package.json
+package-lock.json
+
+# Generated golden eval export (may contain audit data)
+evals/golden_triage.jsonl

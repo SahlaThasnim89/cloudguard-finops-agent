@@ -2,22 +2,90 @@
 
 from __future__ import annotations
 
+import asyncio
+import hmac
+import logging
 import os
+import sys
 import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Literal
 
-from fastapi import Body, FastAPI, HTTPException
+from fastapi import Body, Depends, FastAPI, HTTPException, Request, Security
+from fastapi.responses import JSONResponse
+from fastapi.security import APIKeyHeader
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
-from app.agent import graph
+from app.agent import compute_expires_at
+from app.config import get_api_key
+from app.runtime import Runtime, create_runtime
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_ALERT = "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"
+
+api_key_scheme = APIKeyHeader(
+    name="X-API-Key",
+    scheme_name="CloudGuardApiKey",
+    description="CloudGuard API key (CLOUDGUARD_API_KEY in .env).",
+    auto_error=False,
+)
+approver_id_scheme = APIKeyHeader(
+    name="X-Approver-Id",
+    scheme_name="ApproverIdentity",
+    description="Authenticated operator identity required for approval decisions.",
+    auto_error=False,
+)
+
+
+async def require_api_key(
+    x_api_key: str | None = Security(api_key_scheme),
+) -> None:
+    """Validate X-API-Key in constant time against CLOUDGUARD_API_KEY."""
+    expected = get_api_key()
+    supplied = (x_api_key or "").strip()
+    if not expected or not hmac.compare_digest(
+        supplied.encode("utf-8"), expected.encode("utf-8")
+    ):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid or missing X-API-Key header.",
+            headers={"WWW-Authenticate": "ApiKey"},
+        )
+
+
+def require_approver_id(
+    x_approver_id: str | None = Security(approver_id_scheme),
+) -> str:
+    """Require a non-empty X-Approver-Id header for approval actions."""
+    approver = (x_approver_id or "").strip()
+    if not approver:
+        raise HTTPException(
+            status_code=400,
+            detail="X-Approver-Id header is required for approval decisions.",
+        )
+    return approver
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+    """Create the Postgres or in-memory runtime on startup, close it on shutdown."""
+    runtime = await create_runtime()
+    app.state.runtime = runtime
+    try:
+        yield
+    finally:
+        await runtime.aclose()
+
 
 app = FastAPI(
     title="CloudGuard AI",
     description="Autonomous FinOps & Cloud Incident Triage Agent API",
-    version="0.1.0",
+    version="0.3.0",
+    lifespan=lifespan,
 )
 
 
@@ -39,11 +107,24 @@ class TriageResponse(BaseModel):
     root_cause: str
     proposed_action: str
     runbook_guidance: str
+    runbook_id: str | None
+    chunk_id: str | None
+    runbook_passage: str
+    runbook_is_stale: bool
+    runbook_version: int | None
+    runbook_content_hash: str | None
+    last_verified_at: str | None
+    staleness_warning: str | None
+    expires_at: str
     cost_data: dict[str, Any]
 
 
 class ApprovalRequest(BaseModel):
-    """Operator decision payload to approve or reject a paused triage thread."""
+    """Operator decision payload to approve or reject a paused triage thread.
+
+    The approver identity is taken exclusively from the X-Approver-Id header,
+    never from the JSON body.
+    """
 
     thread_id: str = Field(..., min_length=1)
     approved: bool
@@ -53,9 +134,54 @@ class ApprovalResponse(BaseModel):
     """Response returned after resuming the triage workflow."""
 
     thread_id: str
-    status: Literal["completed", "rejected"]
+    status: Literal["completed", "rejected", "aborted_drift"]
     approved: bool
     execution_result: str
+    drift_reason: str | None = None
+
+
+class AuditEntry(BaseModel):
+    """One immutable approval audit record."""
+
+    id: int
+    thread_id: str
+    alert: str
+    cost_data: dict[str, Any] | None = None
+    logs_snapshot: str | None = None
+    runbook_id: str | None = None
+    chunk_id: str | None = None
+    runbook_passage: str | None = None
+    runbook_is_stale: bool | None = False
+    runbook_version: int | None = None
+    runbook_content_hash: str | None = None
+    last_verified_at: str | None = None
+    staleness_warning: str | None = None
+    root_cause: str | None = None
+    target_service: str | None = None
+    proposed_action: str | None = None
+    decision: str
+    approver_id: str | None = None
+    expires_at: str
+    execution_result: str | None = None
+    drift_reason: str | None = None
+    created_at: str
+    decided_at: str | None = None
+
+
+class EvalExportRecord(BaseModel):
+    """One golden evaluation example exported from a completed triage decision."""
+
+    thread_id: str
+    alert: str
+    cost_data: dict[str, Any] | None = None
+    logs_snapshot: str | None = None
+    runbook_id: str | None = None
+    chunk_id: str | None = None
+    runbook_passage: str | None = None
+    proposed_action: str | None = None
+    decision: Literal["approved", "rejected"]
+    approver_id: str | None = None
+    decided_at: str | None = None
 
 
 class HealthResponse(BaseModel):
@@ -64,45 +190,132 @@ class HealthResponse(BaseModel):
     status: Literal["ok"]
 
 
+def _runtime(request: Request) -> Runtime:
+    """Return the runtime initialized by the FastAPI lifespan."""
+    return request.app.state.runtime
+
+
+def _parse_timestamp(value: str) -> datetime:
+    """Parse an ISO-8601 timestamp into an aware UTC datetime."""
+    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _is_expired(expires_at: str | None) -> bool:
+    """Return True when the approval window has elapsed."""
+    if not expires_at:
+        return False
+    return datetime.now(timezone.utc) > _parse_timestamp(expires_at)
+
+
+async def _finalize_audit(
+    runtime: Runtime,
+    *,
+    thread_id: str,
+    decision: str,
+    approver_id: str,
+    execution_result: str | None,
+    drift_reason: str | None = None,
+) -> None:
+    """Record the final audit decision without masking an already-executed action."""
+    try:
+        updated = await runtime.audit.record_decision(
+            thread_id=thread_id,
+            decision=decision,
+            approver_id=approver_id,
+            execution_result=execution_result,
+            drift_reason=drift_reason,
+        )
+        if not updated:
+            logger.warning(
+                "No pending approval_audit_logs row updated for thread %s (decision=%s).",
+                thread_id,
+                decision,
+            )
+    except Exception:
+        logger.exception("Failed to finalize audit record for thread %s", thread_id)
+
+
 @app.get("/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
     """Return service liveness status."""
     return HealthResponse(status="ok")
 
 
-@app.post("/triage", response_model=TriageResponse)
+@app.post(
+    "/triage",
+    response_model=TriageResponse,
+    dependencies=[Depends(require_api_key)],
+)
 async def start_triage(
+    request: Request,
     payload: TriageRequest = Body(default_factory=TriageRequest),
 ) -> TriageResponse:
     """Trigger a triage run and pause at the HITL approval gate."""
+    runtime = _runtime(request)
     alert_text = payload.alert.strip() or DEFAULT_ALERT
     thread_id = str(uuid.uuid4())
+    expires_at = compute_expires_at()
     config = {"configurable": {"thread_id": thread_id}}
 
-    result = await graph.ainvoke({"alert": alert_text}, config=config)
-    snapshot = await graph.aget_state(config)
+    result = await runtime.graph.ainvoke(
+        {
+            "alert": alert_text,
+            "thread_id": thread_id,
+            "expires_at": expires_at,
+        },
+        config=config,
+    )
+    snapshot = await runtime.graph.aget_state(config)
     if not snapshot.interrupts:
         raise HTTPException(
             status_code=500,
             detail="Triage workflow did not reach the approval gate as expected.",
         )
 
+    passage = result.get("runbook_passage", "")
     return TriageResponse(
         thread_id=thread_id,
         status="awaiting_approval",
         target_service=result.get("target_service", ""),
         root_cause=result.get("root_cause", ""),
         proposed_action=result.get("proposed_action", ""),
-        runbook_guidance=result.get("runbook_guidance", ""),
+        runbook_guidance=passage,
+        runbook_id=result.get("runbook_id"),
+        chunk_id=result.get("chunk_id"),
+        runbook_passage=passage,
+        runbook_is_stale=bool(result.get("runbook_is_stale", False)),
+        runbook_version=result.get("runbook_version"),
+        runbook_content_hash=result.get("runbook_content_hash"),
+        last_verified_at=result.get("last_verified_at"),
+        staleness_warning=result.get("staleness_warning"),
+        expires_at=result.get("expires_at") or expires_at,
         cost_data=result.get("cost_data", {}),
     )
 
 
-@app.post("/triage/approve", response_model=ApprovalResponse)
-async def approve_triage(payload: ApprovalRequest) -> ApprovalResponse:
-    """Resume an interrupted triage thread with the operator's approval decision."""
+@app.post(
+    "/triage/approve",
+    response_model=ApprovalResponse,
+    dependencies=[Depends(require_api_key)],
+    responses={
+        409: {
+            "model": ApprovalResponse,
+            "description": "Action aborted due to runbook drift or recovered service",
+        }
+    },
+)
+async def approve_triage(
+    request: Request,
+    payload: ApprovalRequest,
+    approver_id: str = Depends(require_approver_id),
+) -> Any:
+    """Resume an interrupted thread; reject expired approvals (410) or drift (409)."""
+    runtime = _runtime(request)
     config = {"configurable": {"thread_id": payload.thread_id}}
-    snapshot = await graph.aget_state(config)
+    snapshot = await runtime.graph.aget_state(config)
 
     if not snapshot.created_at or not snapshot.interrupts:
         raise HTTPException(
@@ -110,16 +323,85 @@ async def approve_triage(payload: ApprovalRequest) -> ApprovalResponse:
             detail=f"Thread '{payload.thread_id}' was not found or is not awaiting approval.",
         )
 
-    result = await graph.ainvoke(Command(resume=payload.approved), config=config)
-    approved = bool(result.get("approved", False))
-    status: Literal["completed", "rejected"] = "completed" if approved else "rejected"
+    expires_at = (snapshot.values or {}).get("expires_at")
+    if _is_expired(expires_at):
+        await _finalize_audit(
+            runtime,
+            thread_id=payload.thread_id,
+            decision="expired",
+            approver_id=approver_id,
+            execution_result="Approval window expired before operator decision",
+        )
+        raise HTTPException(
+            status_code=410,
+            detail=f"Approval window for thread '{payload.thread_id}' expired at {expires_at}.",
+        )
 
-    return ApprovalResponse(
+    result = await runtime.graph.ainvoke(Command(resume=payload.approved), config=config)
+    approved = bool(result.get("approved", False))
+    execution_aborted = bool(result.get("execution_aborted", False))
+    drift_reason = result.get("drift_reason")
+
+    if execution_aborted:
+        status: Literal["completed", "rejected", "aborted_drift"] = "aborted_drift"
+    else:
+        status = "completed" if approved else "rejected"
+    decision = "approved" if approved else "rejected"
+    execution_result = result.get("execution_result", "")
+
+    await _finalize_audit(
+        runtime,
+        thread_id=payload.thread_id,
+        decision=decision,
+        approver_id=approver_id,
+        execution_result=execution_result,
+        drift_reason=drift_reason,
+    )
+
+    response = ApprovalResponse(
         thread_id=payload.thread_id,
         status=status,
         approved=approved,
-        execution_result=result.get("execution_result", ""),
+        execution_result=execution_result,
+        drift_reason=drift_reason,
     )
+    if execution_aborted:
+        return JSONResponse(status_code=409, content=response.model_dump())
+    return response
+
+
+@app.get(
+    "/triage/eval-export",
+    response_model=list[EvalExportRecord],
+    dependencies=[Depends(require_api_key)],
+)
+async def export_golden_evals(request: Request) -> list[EvalExportRecord]:
+    """Export completed approved and rejected decisions for golden evaluation."""
+    runtime = _runtime(request)
+    records = await runtime.audit.list_eval_records()
+    return [EvalExportRecord(**record) for record in records]
+
+
+@app.get(
+    "/audit/{thread_id}",
+    response_model=list[AuditEntry],
+    dependencies=[Depends(require_api_key)],
+)
+async def get_audit_trail(thread_id: str, request: Request) -> list[AuditEntry]:
+    """Return the immutable approval audit record for a triage thread."""
+    runtime = _runtime(request)
+    row = await runtime.audit.get_approval(thread_id)
+    if row is None:
+        raise HTTPException(
+            status_code=404,
+            detail=f"No audit entries found for thread '{thread_id}'.",
+        )
+    return [AuditEntry(**row)]
+
+
+def selector_loop_factory(use_subprocess: bool = False) -> asyncio.AbstractEventLoop:
+    """Return a SelectorEventLoop (psycopg async is incompatible with Proactor)."""
+    return asyncio.SelectorEventLoop()
 
 
 if __name__ == "__main__":
@@ -130,4 +412,5 @@ if __name__ == "__main__":
         host=os.getenv("API_HOST", "0.0.0.0"),
         port=int(os.getenv("API_PORT", "8001")),
         reload=True,
+        loop="app.main:selector_loop_factory" if sys.platform == "win32" else "auto",
     )
