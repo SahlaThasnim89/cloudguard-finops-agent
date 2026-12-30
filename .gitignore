@@ -4,3 +4,8 @@
 .env
 .neon
 node_modules/
+
+# Local Neon CLI tooling (app uses DATABASE_URL / docker-compose)
+neon.ts
+package.json
+package-lock.json
