@@ -22,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from app import slack as slack_module
 from app.agent import compute_expires_at
-from app.config import get_api_key
+from app.config import get_api_key, is_service_allowed
 from app.ingest import load_runbook_markdown_files, parse_markdown_runbook
 from app.runtime import Runtime, create_runtime
 
@@ -131,6 +131,39 @@ class ApprovalRequest(BaseModel):
 
     thread_id: str = Field(..., min_length=1)
     approved: bool
+
+
+class GateEvaluateRequest(BaseModel):
+    """Proposed high-risk tool call submitted by an external AI agent."""
+
+    agent_id: str = Field(..., min_length=1, max_length=200)
+    target_service: str = Field(..., min_length=1, max_length=200)
+    proposed_action: str = Field(
+        default="restart_worker", min_length=1, max_length=500
+    )
+    context: str = Field(default="", max_length=5000)
+
+
+class GateEvaluateResponse(BaseModel):
+    """Response returned when an external agent proposal pauses for approval."""
+
+    thread_id: str
+    status: Literal["awaiting_approval"]
+    agent_id: str
+    target_service: str
+    proposed_action: str
+    root_cause: str
+    runbook_id: str | None
+    chunk_id: str | None
+    runbook_passage: str
+    runbook_guidance: str
+    runbook_is_stale: bool
+    runbook_version: int | None
+    runbook_content_hash: str | None
+    last_verified_at: str | None
+    staleness_warning: str | None
+    expires_at: str
+    cost_data: dict[str, Any]
 
 
 class ApprovalResponse(BaseModel):
@@ -422,6 +455,72 @@ async def start_triage(
         runbook_id=result.get("runbook_id"),
         chunk_id=result.get("chunk_id"),
         runbook_passage=passage,
+        runbook_is_stale=bool(result.get("runbook_is_stale", False)),
+        runbook_version=result.get("runbook_version"),
+        runbook_content_hash=result.get("runbook_content_hash"),
+        last_verified_at=result.get("last_verified_at"),
+        staleness_warning=result.get("staleness_warning"),
+        expires_at=result.get("expires_at") or expires_at,
+        cost_data=result.get("cost_data", {}),
+    )
+
+
+@app.post(
+    "/gate/evaluate",
+    response_model=GateEvaluateResponse,
+    dependencies=[Depends(require_api_key)],
+)
+async def gate_evaluate(
+    request: Request,
+    payload: GateEvaluateRequest,
+) -> GateEvaluateResponse:
+    """Govern a proposed high-risk tool call from any external AI agent."""
+    if not is_service_allowed(payload.target_service):
+        raise HTTPException(
+            status_code=403,
+            detail=(
+                f"Target service '{payload.target_service}' is not in "
+                "ALLOWED_SERVICES"
+            ),
+        )
+
+    runtime = _runtime(request)
+    thread_id = str(uuid.uuid4())
+    expires_at = compute_expires_at()
+    config = {"configurable": {"thread_id": thread_id}}
+
+    result = await runtime.graph.ainvoke(
+        {
+            "mode": "gate",
+            "alert": payload.context or payload.proposed_action,
+            "thread_id": thread_id,
+            "expires_at": expires_at,
+            "agent_id": payload.agent_id,
+            "context": payload.context,
+            "target_service": payload.target_service,
+            "proposed_action": payload.proposed_action,
+        },
+        config=config,
+    )
+    snapshot = await runtime.graph.aget_state(config)
+    if not snapshot.interrupts:
+        raise HTTPException(
+            status_code=500,
+            detail="Gate evaluation did not reach the approval gate as expected.",
+        )
+
+    passage = result.get("runbook_passage", "")
+    return GateEvaluateResponse(
+        thread_id=thread_id,
+        status="awaiting_approval",
+        agent_id=payload.agent_id,
+        target_service=result.get("target_service", payload.target_service),
+        proposed_action=result.get("proposed_action", payload.proposed_action),
+        root_cause=result.get("root_cause", ""),
+        runbook_id=result.get("runbook_id"),
+        chunk_id=result.get("chunk_id"),
+        runbook_passage=passage,
+        runbook_guidance=passage,
         runbook_is_stale=bool(result.get("runbook_is_stale", False)),
         runbook_version=result.get("runbook_version"),
         runbook_content_hash=result.get("runbook_content_hash"),

@@ -27,9 +27,38 @@ explicitly simulated so the workflow can be developed without cloud credentials.
 
 | MCP Tool | Status | What it does today |
 | --- | --- | --- |
-| `get_cost_spike` | **Simulated** | Returns a realistic mock AWS cost-spike payload (Bedrock/EC2 spend `$45 -> $310`). Replace the body with AWS Cost Explorer / CUR or GCP Billing queries to go live. |
-| `get_service_logs` | **Simulated** | Returns a fixed HTTP 429 retry-loop log excerpt for the requested service. Replace with CloudWatch Logs / Cloud Logging / Loki queries to go live. |
-| `restart_worker` | **Simulated, live-ready interface** | Enforces the `ALLOWED_SERVICES` allowlist and returns a confirmation string, but does **not** touch any real workload. Wire it to Kubernetes/AWS Systems Manager with least-privilege IAM, dry-run, and rollback controls before enabling live remediation. |
+| `get_cost_spike` | **Simulated by default; live read-only optional** | Returns a realistic mock AWS cost-spike payload (Bedrock/EC2 spend `$45 -> $310`) in default `mock` mode. With `AWS_TELEMETRY_MODE=aws_readonly`, queries AWS Cost Explorer (`ce:GetCostAndUsage`) for daily spend anomalies. |
+| `get_service_logs` | **Simulated by default; live read-only optional** | Returns a fixed HTTP 429 retry-loop log excerpt in `mock` mode. With `AWS_TELEMETRY_MODE=aws_readonly`, queries CloudWatch Logs (`logs:FilterLogEvents`) for recent `ERROR` / `429` events in `AWS_LOG_GROUP` (default `/aws/cloudguard/<service_name>`). |
+| `restart_worker` | **DRY_RUN=true by default** | Enforces the `ALLOWED_SERVICES` allowlist and returns a simulated confirmation unless `DRY_RUN=false` is explicitly set; only then (with `aws_readonly` + `AWS_RESTART_INSTANCE_IDS`) does it send an AWS SSM restart command. |
+
+## Architecture — CloudGuard as an Agent Governance Gateway
+
+```mermaid
+flowchart LR
+    A["External AI Agents<br/>LangGraph · Claude Code<br/>CrewAI · MCP clients"] -->|"POST /gate/evaluate<br/>X-API-Key"| B["ALLOWED_SERVICES<br/>check"]
+    B -->|blocked| B1["403 Forbidden"]
+    B -->|allowed| C["Runbook Grounding<br/>pgvector / keyword + staleness"]
+    C --> D["LangGraph interrupt()<br/>pending approval_audit_logs<br/>+ Slack Block Kit card"]
+    D --> E{"Human decision<br/>REST /triage/approve<br/>or signed Slack button"}
+    E -->|reject| F["Rejected audit outcome"]
+    E -->|approve| G["Atomic claim + 410 TTL<br/>+ chunk drift + live recovery guard"]
+    G -->|breaking drift / recovered| H["409 aborted_drift<br/>update Slack message"]
+    G -->|clear| I["MCP restart_worker<br/>DRY_RUN=true by default"]
+    I --> J["Final immutable audit<br/>+ Slack outcome update"]
+    T["Internal /triage alert"] --> K["MCP telemetry<br/>mock or aws_readonly<br/>+ runbook grounding"]
+    K --> D
+```
+
+- **Generic gateway:** any external agent submits
+  `POST /gate/evaluate` with `{agent_id, target_service, proposed_action, context}`
+  (API-key protected). CloudGuard enforces `ALLOWED_SERVICES`, grounds the action
+  in the matched runbook chunk (with staleness metadata), pauses at `interrupt()`
+  with an `approval_audit_logs` pending row + optional Slack approval card, and
+  applies the same atomic claim/TTL/chunk-drift/live-recovery checks before
+  executing the tool on resume.
+- **Backward compatible:** `/triage` keeps its existing autonomous
+  telemetry → proposal → approval → execute path; both flows share the same
+  governance, audit, and approval endpoints.
 
 ## Tech Stack
 
@@ -116,6 +145,18 @@ curl -X POST http://localhost:8001/triage \
   -d '{"alert": "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"}'
 ```
 
+Or govern a proposed tool call from any external agent:
+
+```bash
+curl -X POST http://localhost:8001/gate/evaluate \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: dev-cloudguard-key" \
+  -d '{"agent_id": "sre-bot", "target_service": "embedding-worker", "proposed_action": "restart_worker", "context": "HTTP 429 retry loop on embedding worker"}'
+```
+
+Both return a `thread_id` paused at the approval gate; approve with
+`/triage/approve` (or a Slack button) using the same headers as below.
+
 Inspect the returned `thread_id`, `runbook_id`, `chunk_id`, `runbook_passage`, and `expires_at`, then resume execution. The approver identity comes from the `X-Approver-Id` header (required, non-empty):
 
 ```bash
@@ -201,6 +242,21 @@ SLACK_APPROVAL_CHANNEL=#cloudguard-approvals
   to Runbook/State Drift**.
 - If `SLACK_BOT_TOKEN` / `SLACK_APPROVAL_CHANNEL` are unset, notifications are
   skipped gracefully and nothing changes for the REST workflow.
+
+## Optional Live Read-Only AWS Telemetry
+
+Default `AWS_TELEMETRY_MODE=mock` keeps the demo offline. Set
+`AWS_TELEMETRY_MODE=aws_readonly` with least-privilege read-only IAM
+(`ce:GetCostAndUsage`, `logs:FilterLogEvents`) to query:
+
+- **Cost Explorer** — `get_cost_spike` compares the latest day's daily
+  `UnblendedCost` per service against the prior baseline and reports the largest anomaly.
+- **CloudWatch Logs** — `get_service_logs` calls `FilterLogEvents` for `?ERROR ?429`
+  in `AWS_LOG_GROUP` (default `/aws/cloudguard/<service_name>`).
+
+`restart_worker` remains simulated under `DRY_RUN=true` (default). Only when
+`DRY_RUN=false` is explicitly set together with `aws_readonly` and
+`AWS_RESTART_INSTANCE_IDS` does it send an SSM `send_command` restart request.
 
 ## Testing & CI
 

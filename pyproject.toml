@@ -3,6 +3,7 @@ name = "cloudguard-ai"
 version = "0.1.0"
 requires-python = ">=3.12"
 dependencies = [
+    "boto3>=1.45.11",
     "fastapi>=0.167.0",
     "fastembed>=0.10.0",
     "httpx>=0.29.0",

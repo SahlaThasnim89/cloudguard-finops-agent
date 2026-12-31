@@ -25,6 +25,7 @@ from fastapi.testclient import TestClient
 
 import app.agent as agent_module
 import app.main as main_module
+import app.mcp_server as mcp_server_module
 import app.slack as slack_module
 from app.runbooks import InMemoryRunbooks
 
@@ -122,6 +123,8 @@ def client(
     monkeypatch.setenv("SLACK_BOT_TOKEN", "")
     monkeypatch.setenv("SLACK_APPROVAL_CHANNEL", "")
     monkeypatch.setenv("SLACK_SIGNING_SECRET", "")
+    monkeypatch.setenv("AWS_TELEMETRY_MODE", "mock")
+    monkeypatch.setenv("DRY_RUN", "true")
     with TestClient(main_module.app) as test_client:
         yield test_client
 
@@ -707,6 +710,244 @@ def test_slack_button_click_approves_executes_and_updates_message(
     assert updates[0][1] == "Approved & Executed"
     assert updates[0][2]["approver_id"] == "slack:U12345:@sahla"
     assert updates[0][2]["thread_id"] == data["thread_id"]
+
+
+def test_gate_evaluate_allowed_service_grounds_runbook_and_pauses(
+    client: TestClient, mcp_calls: list[tuple[str, dict[str, Any]]]
+) -> None:
+    # Missing API key -> 401.
+    assert (
+        client.post(
+            "/gate/evaluate",
+            json={
+                "agent_id": "sre-bot",
+                "target_service": "embedding-worker",
+                "proposed_action": "restart_worker",
+                "context": "HTTP 429 retry loop",
+            },
+        ).status_code
+        == 401
+    )
+
+    response = client.post(
+        "/gate/evaluate",
+        headers=AUTH_HEADERS,
+        json={
+            "agent_id": "sre-bot",
+            "target_service": "embedding-worker",
+            "proposed_action": "restart_worker",
+            "context": "HTTP 429 retry loop and throttling on embedding-worker",
+        },
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["status"] == "awaiting_approval"
+    assert data["agent_id"] == "sre-bot"
+    assert data["target_service"] == "embedding-worker"
+    assert data["proposed_action"] == "restart_worker"
+    assert data["runbook_id"] == "RB-429-RETRY-LOOP"
+    assert data["chunk_id"] == "RB-429-RETRY-LOOP::chunk-00"
+    assert data["runbook_passage"]
+    assert data["runbook_is_stale"] is False
+    assert data["staleness_warning"] is None
+    assert data["expires_at"]
+
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["decision"] == "pending"
+    assert audit["target_service"] == "embedding-worker"
+    assert audit["proposed_action"] == "restart_worker"
+    assert audit["runbook_id"] == "RB-429-RETRY-LOOP"
+    assert audit["chunk_id"] == "RB-429-RETRY-LOOP::chunk-00"
+
+    assert not [call for call in mcp_calls if call[0] == "restart_worker"]
+
+    approve = client.post(
+        "/triage/approve",
+        headers=APPROVER_HEADERS,
+        json={"thread_id": data["thread_id"], "approved": True},
+    )
+    assert approve.status_code == 200, approve.text
+    assert approve.json()["status"] == "completed"
+
+    restart_calls = [call for call in mcp_calls if call[0] == "restart_worker"]
+    assert restart_calls == [
+        ("restart_worker", {"service_name": "embedding-worker"})
+    ]
+    final_audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert final_audit["decision"] == "approved"
+    assert final_audit["approver_id"] == APPROVER_ID
+
+
+def test_gate_evaluate_blocks_unapproved_service(
+    client: TestClient, mcp_calls: list[tuple[str, dict[str, Any]]]
+) -> None:
+    response = client.post(
+        "/gate/evaluate",
+        headers=AUTH_HEADERS,
+        json={
+            "agent_id": "sre-bot",
+            "target_service": "rogue-service",
+            "proposed_action": "restart_worker",
+            "context": "please restart this",
+        },
+    )
+    assert response.status_code == 403
+    detail = response.json()["detail"]
+    assert "rogue-service" in detail
+    assert "ALLOWED_SERVICES" in detail
+    assert not [call for call in mcp_calls if call[0] == "restart_worker"]
+
+
+def test_gate_evaluate_flags_stale_runbook_grounding(client: TestClient) -> None:
+    response = client.post(
+        "/gate/evaluate",
+        headers=AUTH_HEADERS,
+        json={
+            "agent_id": "sre-bot",
+            "target_service": "embedding-worker",
+            "proposed_action": "restart_worker",
+            "context": "Worker pod OOMKilled out of memory exit code 137 crashloop memory leak",
+        },
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["runbook_id"] == "RB-OOM-CRASHLOOP"
+    assert data["runbook_is_stale"] is True
+    assert data["staleness_warning"]
+    assert "stale" in data["staleness_warning"].lower()
+
+
+class _FakeCostExplorer:
+    def get_cost_and_usage(self, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "ResultsByTime": [
+                {
+                    "TimePeriod": {"Start": "2026-12-29"},
+                    "Groups": [
+                        {
+                            "Keys": ["Amazon Bedrock"],
+                            "Metrics": {"UnblendedCost": {"Amount": "45.0"}},
+                        },
+                        {
+                            "Keys": ["Amazon EC2"],
+                            "Metrics": {"UnblendedCost": {"Amount": "10.0"}},
+                        },
+                    ],
+                },
+                {
+                    "TimePeriod": {"Start": "2026-12-30"},
+                    "Groups": [
+                        {
+                            "Keys": ["Amazon Bedrock"],
+                            "Metrics": {"UnblendedCost": {"Amount": "310.0"}},
+                        },
+                        {
+                            "Keys": ["Amazon EC2"],
+                            "Metrics": {"UnblendedCost": {"Amount": "12.0"}},
+                        },
+                    ],
+                },
+            ]
+        }
+
+
+class _FakeCloudWatchLogs:
+    def __init__(self) -> None:
+        self.kwargs: dict[str, Any] | None = None
+
+    def filter_log_events(self, **kwargs: Any) -> dict[str, Any]:
+        self.kwargs = kwargs
+        return {
+            "events": [
+                {"message": "2026-12-31T09:00:00Z ERROR HTTP 429 retry loop"}
+            ]
+        }
+
+
+class _FakeSSM:
+    def __init__(self) -> None:
+        self.kwargs: dict[str, Any] | None = None
+
+    def send_command(self, **kwargs: Any) -> dict[str, Any]:
+        self.kwargs = kwargs
+        return {"Command": {"CommandId": "cmd-123"}}
+
+
+def test_aws_telemetry_defaults_to_mock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_TELEMETRY_MODE", "mock")
+    monkeypatch.setenv("DRY_RUN", "true")
+
+    cost = mcp_server_module.get_cost_spike()
+    assert cost["services"] == ["Bedrock", "EC2"]
+    assert cost["current_daily_cost_usd"] == 310.0
+
+    logs = mcp_server_module.get_service_logs("embedding-worker")
+    assert "429" in logs
+
+    result = mcp_server_module.restart_worker("embedding-worker")
+    assert "Successfully restarted embedding-worker" in result
+    assert "DRY_RUN=true" in result
+
+
+def test_aws_readonly_telemetry_and_dry_run_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_TELEMETRY_MODE", "aws_readonly")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.setenv("AWS_LOG_GROUP", "/aws/cloudguard/embedding-worker")
+    fake_ce = _FakeCostExplorer()
+    fake_logs = _FakeCloudWatchLogs()
+    fake_ssm = _FakeSSM()
+    clients = {"ce": fake_ce, "logs": fake_logs, "ssm": fake_ssm}
+    monkeypatch.setattr(
+        mcp_server_module, "_aws_client", lambda service_name: clients[service_name]
+    )
+
+    cost = mcp_server_module.get_cost_spike()
+    assert cost["source"] == "aws_cost_explorer"
+    assert cost["services"] == ["Amazon Bedrock"]
+    assert cost["normal_daily_cost_usd"] == 45.0
+    assert cost["current_daily_cost_usd"] == 310.0
+    assert cost["spike_multiplier"] == 6.89
+
+    logs = mcp_server_module.get_service_logs("embedding-worker")
+    assert "ERROR HTTP 429" in logs
+    assert fake_logs.kwargs is not None
+    assert fake_logs.kwargs["logGroupName"] == "/aws/cloudguard/embedding-worker"
+    assert fake_logs.kwargs["filterPattern"] == "?ERROR ?429"
+
+    # DRY_RUN=true keeps remediation simulated and never calls SSM.
+    result = mcp_server_module.restart_worker("embedding-worker")
+    assert "Successfully restarted embedding-worker" in result
+    assert "DRY_RUN=true" in result
+    assert fake_ssm.kwargs is None
+
+
+def test_aws_readonly_live_restart_requires_explicit_dry_run_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_TELEMETRY_MODE", "aws_readonly")
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("AWS_RESTART_INSTANCE_IDS", "i-111,i-222")
+    fake_ssm = _FakeSSM()
+    monkeypatch.setattr(
+        mcp_server_module, "_aws_client", lambda service_name: fake_ssm
+    )
+
+    result = mcp_server_module.restart_worker("embedding-worker")
+    assert "Successfully restarted embedding-worker" in result
+    assert "SSM command cmd-123" in result
+    assert fake_ssm.kwargs is not None
+    assert fake_ssm.kwargs["InstanceIds"] == ["i-111", "i-222"]
+    assert (
+        fake_ssm.kwargs["Parameters"]["commands"][0]
+        == "systemctl restart embedding-worker"
+    )
 
 
 def test_eval_export_returns_only_completed_decisions(client: TestClient) -> None:
