@@ -1,24 +1,30 @@
-# CloudGuard AI — Autonomous FinOps & Cloud Incident Triage Agent
+# CloudGuard AI — Approval & Runbook-Governance Gateway for AI Agents
 
-CloudGuard AI is a production-oriented agentic backend that detects cloud cost anomalies and service errors, diagnoses root causes across logs and engineering runbooks, and executes remediation actions behind a Human-in-the-Loop (HITL) approval gate.
+CloudGuard AI is a safety-first AI agent governance and human-in-the-loop (HITL) approval gateway that sits between autonomous agents (LangGraph, Claude Code, CrewAI, MCP clients) and high-risk infrastructure actions.
 
-Built with LangGraph, LangChain, Model Context Protocol (MCP), FastAPI, and PostgreSQL (pgvector).
+Built with LangGraph, Model Context Protocol (MCP), FastAPI, PostgreSQL (pgvector), and Slack interactive approvals.
 
 ## Why I Built This
 
-In cloud-native environments, sudden billing spikes (e.g., runaway retry loops or oversized workloads) and production incidents require engineers to manually correlate billing metrics, error logs, and past incident runbooks before taking action. CloudGuard AI automates the investigation and root-cause analysis while enforcing strict safety guardrails so no infrastructure change runs without human sign-off.
+Autonomous agents fail in production when tool calls run without deterministic guardrails, grounded standard operating procedures (SOPs), or verifiable human sign-off. Instead of trusting prompt instructions alone, CloudGuard AI enforces execution boundaries in code:
+
+- **Policy & Allowlist Enforcement (`POST /gate/evaluate`):** Validates proposed tool calls from external agents against `ALLOWED_SERVICES` before anything runs.
+- **Versioned Runbook Grounding (pgvector + Markdown SOPs):** Grounds proposed actions in real Markdown runbooks (`runbooks/*.md`), surfaces exact `runbook_id` + `chunk_id` citations, flags stale SOPs (`last_verified_at`), and blocks execution (`409 Conflict`) if a chunk undergoes a breaking edit (numeric thresholds, service names, or commands) or if the service recovers while waiting.
+- **Human-in-the-Loop Checkpointing (LangGraph `interrupt()` + Slack):** Pauses execution in `AsyncPostgresSaver` with a 24-hour TTL (`410 Gone`), sends interactive **Approve Remediation** / **Reject** cards to Slack (`X-Slack-Signature` verified), enforces atomic single-claim execution, and logs the exact telemetry snapshot and approver identity in an immutable `approval_audit_logs` table.
+- **Reference Workflow Included (`/triage`):** Ships with a complete FinOps & cloud incident triage copilot (`get_cost_spike`, `get_service_logs`, `restart_worker` via MCP), supporting both offline mock mode and optional `AWS_TELEMETRY_MODE=aws_readonly`.
 
 ## Key Capabilities
 
+- **Generic Agent Governance Gateway (`POST /gate/evaluate`):** Any external agent can submit a proposed high-risk tool call (`agent_id`, `target_service`, `proposed_action`, `context`); CloudGuard enforces the allowlist, grounds it in a runbook chunk, pauses for approval, and applies drift/live-recovery guards before execution.
 - **Autonomous Multi-Step Triage (LangGraph):** Orchestrates a stateful workflow that inspects cost spikes, fetches service error logs, correlates runbook fixes, and routes remediation plans.
 - **Standardized Tool Integration via MCP:** Decouples cloud telemetry and remediation actions into a dedicated Model Context Protocol (MCP) server (`get_cost_spike`, `get_service_logs`, `restart_worker`), allowing new cloud providers to be plugged in without rewriting agent logic.
-- **Runbook Knowledge Retrieval (pgvector RAG):** Chunks incident runbooks, embeds them locally with fastembed (`BAAI/bge-small-en-v1.5`, 384 dims, zero API keys), and retrieves passages from PostgreSQL via pgvector cosine similarity. Falls back to deterministic keyword matching when `DATABASE_URL` is unset.
-- **Human-in-the-Loop Safety Gate (interrupt):** Pauses graph execution via LangGraph checkpointing before executing high-impact actions (like restarting services), requiring explicit operator approval via API, with a 24-hour approval TTL.
+- **Runbook Knowledge Retrieval (pgvector RAG):** Chunks Markdown SOPs and incident runbooks, embeds them locally with fastembed (`BAAI/bge-small-en-v1.5`, 384 dims, zero API keys), and retrieves passages from PostgreSQL via pgvector cosine similarity. Falls back to deterministic keyword matching when `DATABASE_URL` is unset.
+- **Human-in-the-Loop Safety Gate (interrupt + Slack):** Pauses graph execution via LangGraph checkpointing before executing high-impact actions (like restarting services), requiring explicit operator approval via REST or Slack, with a 24-hour approval TTL and atomic single-claim execution.
 - **Postgres-Backed State & Immutable Audit Trail:** Persists LangGraph checkpoints with `AsyncPostgresSaver` so paused threads survive restarts, and maintains an immutable `approval_audit_logs` record (alert, cost data, logs snapshot, runbook passage, proposal, decision, approver, expiry, execution result).
-- **Security Controls:** Every triage/approval/audit endpoint requires an `X-API-Key` header (constant-time `hmac.compare_digest` against `CLOUDGUARD_API_KEY`). Approvals additionally require a non-empty `X-Approver-Id` header, which is persisted as the authoritative `approver_id`. Remediation targets are checked against the `ALLOWED_SERVICES` allowlist in both `execute_node` and `restart_worker`, and untrusted telemetry is XML-delimited with prompt-injection guardrails.
+- **Security Controls:** Governance, triage, approval, and audit endpoints require an `X-API-Key` header (constant-time `hmac.compare_digest` against `CLOUDGUARD_API_KEY`). REST approvals require a non-empty `X-Approver-Id` header; Slack interactions are verified with `X-Slack-Signature` and use the verified Slack user identity as `approver_id`. Remediation targets are checked against `ALLOWED_SERVICES` in both `execute_node` and `restart_worker`, and untrusted telemetry is XML-delimited with prompt-injection guardrails.
 - **Golden Eval Export:** `GET /triage/eval-export` and `scripts/export_evals.py` export completed **approved** and **rejected** decisions from `approval_audit_logs` to `evals/golden_triage.jsonl`, including input telemetry, matched `runbook_id` / `chunk_id`, proposed action, and human decision label.
-- **Automated Tests & CI:** `tests/test_workflow.py` covers the HITL pause/resume flow, approval/rejection, expiry, authentication, allowlist enforcement, and eval export; GitHub Actions runs `uv sync` and `uv run pytest` on every push and pull request.
-- **Async API:** Exposes endpoints via FastAPI for triggering triage runs, approving/rejecting proposed fixes (`410 Gone` for expired approvals), exporting golden evals, and reading the audit record.
+- **Automated Tests & CI:** `tests/test_workflow.py` covers governance, HITL pause/resume, approval/rejection, expiry, authentication, allowlist enforcement, Slack signatures, drift guards, AWS telemetry mode, runbook ingestion, and eval export; GitHub Actions runs `uv sync` and `uv run pytest` on every push and pull request.
+- **Async API:** Exposes endpoints via FastAPI for triggering triage runs, governing external agent actions (`POST /gate/evaluate`), approving/rejecting proposed fixes (`410 Gone` for expired approvals, Slack interactions), ingesting Markdown runbooks, exporting golden evals, and reading the audit record.
 
 ## MCP Telemetry & Remediation Handlers
 
