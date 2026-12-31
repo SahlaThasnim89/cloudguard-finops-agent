@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hmac
+import json
 import logging
 import os
 import sys
@@ -21,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from app.agent import compute_expires_at
 from app.config import get_api_key
+from app.ingest import load_runbook_markdown_files, parse_markdown_runbook
 from app.runtime import Runtime, create_runtime
 
 logger = logging.getLogger(__name__)
@@ -184,6 +186,44 @@ class EvalExportRecord(BaseModel):
     decided_at: str | None = None
 
 
+class RunbookIngestDocument(BaseModel):
+    """One Markdown runbook document supplied to the ingest endpoint."""
+
+    content: str | None = None
+    markdown: str | None = None
+    filename: str | None = None
+
+
+class RunbookIngestRequest(BaseModel):
+    """Request payload for POST /runbooks/ingest."""
+
+    documents: list[RunbookIngestDocument] | None = None
+    markdown: str | None = None
+    content: str | None = None
+    filename: str | None = None
+
+
+class RunbookIngestResult(BaseModel):
+    """Outcome for one ingested chunk."""
+
+    runbook_id: str
+    chunk_id: str
+    status: str
+    is_breaking: bool
+    change_type: str
+    version: int
+    content_hash: str
+    detail: str
+
+
+class RunbookIngestResponse(BaseModel):
+    """Response returned by POST /runbooks/ingest."""
+
+    documents_processed: int
+    chunks_processed: int
+    results: list[RunbookIngestResult]
+
+
 class HealthResponse(BaseModel):
     """Health check response."""
 
@@ -315,6 +355,13 @@ async def approve_triage(
     """Resume an interrupted thread; reject expired approvals (410) or drift (409)."""
     runtime = _runtime(request)
     config = {"configurable": {"thread_id": payload.thread_id}}
+    existing = await runtime.audit.get_approval(payload.thread_id)
+    if existing is not None and existing.get("decision") != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail="Approval already claimed or processed",
+        )
+
     snapshot = await runtime.graph.aget_state(config)
 
     if not snapshot.created_at or not snapshot.interrupts:
@@ -325,6 +372,12 @@ async def approve_triage(
 
     expires_at = (snapshot.values or {}).get("expires_at")
     if _is_expired(expires_at):
+        claimed = await runtime.audit.claim_approval(payload.thread_id)
+        if not claimed:
+            raise HTTPException(
+                status_code=409,
+                detail="Approval already claimed or processed",
+            )
         await _finalize_audit(
             runtime,
             thread_id=payload.thread_id,
@@ -335,6 +388,13 @@ async def approve_triage(
         raise HTTPException(
             status_code=410,
             detail=f"Approval window for thread '{payload.thread_id}' expired at {expires_at}.",
+        )
+
+    claimed = await runtime.audit.claim_approval(payload.thread_id)
+    if not claimed:
+        raise HTTPException(
+            status_code=409,
+            detail="Approval already claimed or processed",
         )
 
     result = await runtime.graph.ainvoke(Command(resume=payload.approved), config=config)
@@ -368,6 +428,88 @@ async def approve_triage(
     if execution_aborted:
         return JSONResponse(status_code=409, content=response.model_dump())
     return response
+
+
+@app.post(
+    "/runbooks/ingest",
+    response_model=RunbookIngestResponse,
+    dependencies=[Depends(require_api_key)],
+)
+async def ingest_runbooks(request: Request) -> RunbookIngestResponse:
+    """Ingest Markdown runbooks from the request or the runbooks/ directory."""
+    runtime = _runtime(request)
+    raw_docs: list[tuple[str | None, str]] = []
+
+    content_type = request.headers.get("content-type", "").lower()
+    raw_body = await request.body()
+    if raw_body.strip():
+        if "application/json" in content_type or raw_body.lstrip().startswith(b"{"):
+            try:
+                data = json.loads(raw_body)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(
+                    status_code=400, detail=f"Invalid JSON payload: {exc}"
+                ) from exc
+            try:
+                payload = RunbookIngestRequest.model_validate(data)
+            except Exception as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            if payload.documents:
+                for document in payload.documents:
+                    text = document.content or document.markdown
+                    if not text or not text.strip():
+                        raise HTTPException(
+                            status_code=400,
+                            detail="Each document requires 'content' or 'markdown'.",
+                        )
+                    raw_docs.append((document.filename, text))
+            else:
+                inline = payload.markdown or payload.content
+                if inline and inline.strip():
+                    raw_docs.append((payload.filename, inline))
+        else:
+            raw_docs.append((None, raw_body.decode("utf-8", errors="replace")))
+
+    if not raw_docs:
+        raw_docs = load_runbook_markdown_files()
+    if not raw_docs:
+        raise HTTPException(
+            status_code=400, detail="No Markdown runbook documents found to ingest."
+        )
+
+    parsed_documents = []
+    for filename, text in raw_docs:
+        try:
+            parsed_documents.append(parse_markdown_runbook(text, filename=filename))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    try:
+        ingested = await runtime.runbooks.ingest_runbooks(parsed_documents)
+    except Exception as exc:
+        logger.exception("Runbook ingestion failed")
+        raise HTTPException(
+            status_code=500, detail=f"Runbook ingestion failed: {exc}"
+        ) from exc
+
+    results = [
+        RunbookIngestResult(
+            runbook_id=result.runbook_id,
+            chunk_id=result.chunk_id,
+            status=result.status,
+            is_breaking=result.is_breaking,
+            change_type=result.change_type,
+            version=result.version,
+            content_hash=result.content_hash,
+            detail=result.detail,
+        )
+        for result in ingested
+    ]
+    return RunbookIngestResponse(
+        documents_processed=len(parsed_documents),
+        chunks_processed=len(results),
+        results=results,
+    )
 
 
 @app.get(

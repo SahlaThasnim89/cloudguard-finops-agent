@@ -23,6 +23,7 @@ class Runtime:
     graph: Any
     audit: Any
     backend: str
+    runbooks: Any = None
     database: Database | None = None
 
     async def aclose(self) -> None:
@@ -46,6 +47,7 @@ async def create_runtime() -> Runtime:
             ),
             audit=audit,
             backend="memory",
+            runbooks=runbooks,
         )
 
     database = await Database.connect(database_url)
@@ -58,5 +60,6 @@ async def create_runtime() -> Runtime:
         ),
         audit=database,
         backend="postgres",
+        runbooks=database,
         database=database,
     )

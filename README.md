@@ -20,6 +20,17 @@ In cloud-native environments, sudden billing spikes (e.g., runaway retry loops o
 - **Automated Tests & CI:** `tests/test_workflow.py` covers the HITL pause/resume flow, approval/rejection, expiry, authentication, allowlist enforcement, and eval export; GitHub Actions runs `uv sync` and `uv run pytest` on every push and pull request.
 - **Async API:** Exposes endpoints via FastAPI for triggering triage runs, approving/rejecting proposed fixes (`410 Gone` for expired approvals), exporting golden evals, and reading the audit record.
 
+## MCP Telemetry & Remediation Handlers
+
+The MCP tool schemas are production-shaped, but the current handler bodies are
+explicitly simulated so the workflow can be developed without cloud credentials.
+
+| MCP Tool | Status | What it does today |
+| --- | --- | --- |
+| `get_cost_spike` | **Simulated** | Returns a realistic mock AWS cost-spike payload (Bedrock/EC2 spend `$45 -> $310`). Replace the body with AWS Cost Explorer / CUR or GCP Billing queries to go live. |
+| `get_service_logs` | **Simulated** | Returns a fixed HTTP 429 retry-loop log excerpt for the requested service. Replace with CloudWatch Logs / Cloud Logging / Loki queries to go live. |
+| `restart_worker` | **Simulated, live-ready interface** | Enforces the `ALLOWED_SERVICES` allowlist and returns a confirmation string, but does **not** touch any real workload. Wire it to Kubernetes/AWS Systems Manager with least-privilege IAM, dry-run, and rollback controls before enabling live remediation. |
+
 ## Tech Stack
 
 - **Orchestration & LLM Layer:** LangGraph, LangChain, Anthropic / OpenAI / AWS Bedrock
@@ -39,12 +50,13 @@ uv sync
 
 ### 2. Choose a Database Setup
 
-**Option A — Local PostgreSQL with Docker (recommended for local dev)**
+**Option A — Docker Compose (Postgres + API)**
 
 ```bash
-docker compose up -d
-# Starts pgvector/pgvector:pg16 on localhost:5432
-# database=cloudguard user=cloudguard password=cloudguard
+docker compose up -d --build
+# Starts Postgres (pgvector/pgvector:pg16) on localhost:5432 and the API on localhost:8001.
+# To run the API locally with uv instead, start only the database:
+#   docker compose up -d postgres
 ```
 
 **Option B — Neon (hosted Postgres with pgvector)**
@@ -90,7 +102,8 @@ cp .env.example .env
 ### 4. Run the MCP Server & FastAPI Backend
 
 ```bash
-# Start the FastAPI service on port 8001 (connects to the MCP tool server automatically)
+# If you used `docker compose up -d --build`, the API is already running on port 8001.
+# Otherwise start it locally (connects to the MCP tool server automatically):
 uv run uvicorn app.main:app --reload --port 8001
 ```
 

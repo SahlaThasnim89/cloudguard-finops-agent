@@ -31,12 +31,12 @@ from pydantic import BaseModel, Field
 
 from app.config import (
     PROJECT_ROOT,
-    get_allowed_services,
     get_approval_ttl_hours,
     is_service_allowed,
     is_valid_api_key,
     load_env,
 )
+from app.materiality import classify_chunk_drift
 from app.runbooks import InMemoryRunbooks, RunbookMatch, RunbookRetriever
 
 logger = logging.getLogger(__name__)
@@ -471,16 +471,6 @@ async def approval_gate_node(
     return {"approved": approved, "expires_at": expires_at}
 
 
-_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
-_SERVICE_NAME_RE = re.compile(
-    r"\b[a-z0-9]+(?:-[a-z0-9]+)*(?:-worker|-gateway|-service)\b"
-)
-_BACKTICK_RE = re.compile(r"`([^`]+)`")
-_COMMAND_WORD_RE = re.compile(
-    r"\b(?:restart_worker|[a-z][a-z0-9_]*(?:_worker|_pod|_deployment|_service)"
-    r"|kubectl|helm|systemctl|docker|aws|gcloud|az)\b"
-)
-
 _RECOVERY_LOG_MARKERS = (
     "recovered",
     "recovery complete",
@@ -515,58 +505,6 @@ _ACTIVE_ANOMALY_MARKERS = (
 )
 
 
-def _extract_material_fingerprint(text: str) -> dict[str, tuple[str, ...]]:
-    """Extract material runbook elements: numbers, service names, and commands."""
-    lowered = (text or "").lower()
-    numbers = tuple(sorted(_NUMBER_RE.findall(lowered)))
-
-    services = set(_SERVICE_NAME_RE.findall(lowered))
-    for service in get_allowed_services():
-        if service in lowered:
-            services.add(service)
-
-    commands: set[str] = set()
-    for span in _BACKTICK_RE.findall(lowered):
-        normalized = " ".join(span.split())
-        if normalized:
-            commands.add(normalized)
-    for token in _COMMAND_WORD_RE.findall(lowered):
-        commands.add(token)
-
-    return {
-        "numbers": numbers,
-        "services": tuple(sorted(services)),
-        "commands": tuple(sorted(commands)),
-    }
-
-
-def _classify_chunk_drift(
-    old_content: str, new_content: str, change_type: str | None
-) -> tuple[bool, str]:
-    """Return (is_breaking, detail) for a changed runbook chunk."""
-    if (change_type or "").strip().lower() == "breaking":
-        return True, "runbook chunk is explicitly tagged change_type='breaking'"
-
-    old_fingerprint = _extract_material_fingerprint(old_content)
-    new_fingerprint = _extract_material_fingerprint(new_content)
-    changed = [
-        label
-        for key, label in (
-            ("numbers", "numeric thresholds"),
-            ("services", "service names"),
-            ("commands", "CLI/tool commands"),
-        )
-        if old_fingerprint[key] != new_fingerprint[key]
-    ]
-    if changed:
-        return True, "material runbook edit changed " + ", ".join(changed)
-
-    return (
-        False,
-        "minor typo/formatting edit with identical thresholds, services, and commands",
-    )
-
-
 async def _check_chunk_drift(
     state: TriageState, runbooks: RunbookRetriever
 ) -> tuple[bool, str | None, str | None]:
@@ -588,7 +526,7 @@ async def _check_chunk_drift(
     if current.content_hash == frozen_hash and current.version == frozen_version:
         return False, None, None
 
-    breaking, detail = _classify_chunk_drift(
+    breaking, detail = classify_chunk_drift(
         state.get("runbook_passage") or "",
         current.content or "",
         current.change_type,

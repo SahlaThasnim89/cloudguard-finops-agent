@@ -22,11 +22,16 @@ from typing import Any, Sequence
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from app.ingest import (
+    IngestResult,
+    ParsedRunbook,
+    classify_ingested_chunk,
+    load_parsed_runbook_documents,
+    parsed_runbooks_from_defaults,
+)
 from app.runbooks import (
-    DEFAULT_RUNBOOKS,
     NO_MATCH,
     RunbookMatch,
-    build_runbook_chunks,
 )
 
 logger = logging.getLogger(__name__)
@@ -191,7 +196,7 @@ class Database:
                         target_service TEXT,
                         proposed_action TEXT,
                         decision TEXT NOT NULL DEFAULT 'pending'
-                            CHECK (decision IN ('pending', 'approved', 'rejected', 'expired')),
+                            CHECK (decision IN ('pending', 'processing', 'approved', 'rejected', 'expired')),
                         approver_id TEXT,
                         expires_at TIMESTAMPTZ NOT NULL,
                         execution_result TEXT,
@@ -243,7 +248,7 @@ class Database:
                         IF TG_OP = 'DELETE' THEN
                             RAISE EXCEPTION 'approval_audit_logs rows are immutable and cannot be deleted';
                         END IF;
-                        IF OLD.decision <> 'pending' THEN
+                        IF OLD.decision NOT IN ('pending', 'processing') THEN
                             RAISE EXCEPTION 'approval_audit_logs row is finalized and immutable';
                         END IF;
                         IF NEW.id IS DISTINCT FROM OLD.id
@@ -264,11 +269,13 @@ class Database:
                             OR NEW.runbook_version IS DISTINCT FROM OLD.runbook_version
                             OR NEW.runbook_content_hash IS DISTINCT FROM OLD.runbook_content_hash
                             OR NEW.last_verified_at IS DISTINCT FROM OLD.last_verified_at
-                            OR NEW.decision NOT IN ('approved', 'rejected', 'expired')
+                            OR NEW.decision = 'pending'
+                            OR (OLD.decision = 'pending' AND NEW.decision NOT IN ('processing', 'approved', 'rejected', 'expired'))
+                            OR (OLD.decision = 'processing' AND NEW.decision NOT IN ('approved', 'rejected', 'expired'))
                         THEN
-                            RAISE EXCEPTION 'approval_audit_logs only allows a one-time pending-to-final decision';
+                            RAISE EXCEPTION 'approval_audit_logs only allows a one-time pending/processing to final decision transition';
                         END IF;
-                        IF NEW.decided_at IS NULL THEN
+                        IF NEW.decision IN ('approved', 'rejected', 'expired') AND NEW.decided_at IS NULL THEN
                             NEW.decided_at := now();
                         END IF;
                         RETURN NEW;
@@ -287,56 +294,158 @@ class Database:
                     FOR EACH ROW EXECUTE FUNCTION enforce_approval_audit_logs_immutability()
                     """
                 )
+                # Upgrade the decision check constraint to include 'processing'.
+                await cur.execute(
+                    "ALTER TABLE approval_audit_logs "
+                    "DROP CONSTRAINT IF EXISTS approval_audit_logs_decision_check"
+                )
+                await cur.execute(
+                    """
+                    ALTER TABLE approval_audit_logs
+                    ADD CONSTRAINT approval_audit_logs_decision_check
+                    CHECK (decision IN ('pending', 'processing', 'approved', 'rejected', 'expired'))
+                    """
+                )
 
     async def seed_runbook_chunks(self) -> None:
-        """Idempotently chunk, embed, and upsert runbooks with freshness metadata."""
-        chunks = build_runbook_chunks(DEFAULT_RUNBOOKS)
-        vectors = await asyncio.to_thread(
-            self._embedder.embed_passages,
-            [chunk.embedding_text() for chunk in chunks],
+        """Startup loader: parse runbooks/*.md (or builtin fallback) and upsert chunks."""
+        documents = load_parsed_runbook_documents()
+        if not documents:
+            documents = parsed_runbooks_from_defaults()
+        results = await self.ingest_runbooks(documents)
+        logger.info(
+            "Startup runbook ingestion: %d document(s), %d chunk(s)",
+            len(documents),
+            len(results),
         )
-        now = datetime.now(timezone.utc)
+
+    async def ingest_runbooks(
+        self, documents: Sequence[ParsedRunbook]
+    ) -> list[IngestResult]:
+        """Classify, embed, and upsert parsed Markdown runbook chunks."""
+        chunks = [chunk for document in documents for chunk in document.chunks]
+        if not chunks:
+            return []
+
+        existing: dict[str, dict[str, Any]] = {}
         async with self.pool.connection() as conn:
             async with conn.cursor() as cur:
-                for chunk, vector in zip(chunks, vectors, strict=True):
-                    last_verified_at = now - timedelta(
-                        days=chunk.last_verified_days_ago
-                    )
+                for chunk in chunks:
                     await cur.execute(
-                        """
-                        INSERT INTO runbook_chunks (
-                            runbook_id, chunk_id, title, service_tag, content,
-                            embedding, last_verified_at, max_age_days, version,
-                            content_hash, change_type
-                        )
-                        VALUES (%s, %s, %s, %s, %s, %s::vector, %s, %s, %s, %s, %s)
-                        ON CONFLICT (chunk_id) DO UPDATE SET
-                            runbook_id = EXCLUDED.runbook_id,
-                            title = EXCLUDED.title,
-                            service_tag = EXCLUDED.service_tag,
-                            content = EXCLUDED.content,
-                            embedding = EXCLUDED.embedding,
-                            last_verified_at = EXCLUDED.last_verified_at,
-                            max_age_days = EXCLUDED.max_age_days,
-                            version = EXCLUDED.version,
-                            content_hash = EXCLUDED.content_hash,
-                            change_type = EXCLUDED.change_type
-                        """,
-                        (
-                            chunk.runbook_id,
-                            chunk.chunk_id,
-                            chunk.title,
-                            chunk.service_tag,
-                            chunk.content,
-                            _vector_literal(vector),
-                            last_verified_at,
-                            chunk.max_age_days,
-                            chunk.version,
-                            chunk.content_hash,
-                            chunk.change_type,
-                        ),
+                        "SELECT content, version FROM runbook_chunks WHERE chunk_id = %s",
+                        (chunk.chunk_id,),
                     )
-        logger.info("Seeded/updated %d runbook chunk(s).", len(chunks))
+                    row = await cur.fetchone()
+                    if row is not None:
+                        existing[chunk.chunk_id] = row
+
+        plan: list[tuple[Any, IngestResult, bool]] = []
+        for chunk in chunks:
+            row = existing.get(chunk.chunk_id)
+            existing_content = row["content"] if row else None
+            existing_version = row["version"] if row else None
+            status, is_breaking, version, detail = classify_ingested_chunk(
+                existing_content, existing_version, chunk
+            )
+            result = IngestResult(
+                runbook_id=chunk.runbook_id,
+                chunk_id=chunk.chunk_id,
+                status=status,
+                is_breaking=is_breaking,
+                change_type=chunk.change_type,
+                version=version,
+                content_hash=chunk.content_hash,
+                detail=detail,
+            )
+            needs_embedding = existing_content is None or status in {
+                "minor_update",
+                "breaking_update",
+            }
+            plan.append((chunk, result, needs_embedding))
+
+        to_embed = [chunk for chunk, _, needs in plan if needs]
+        vectors = (
+            await asyncio.to_thread(
+                self._embedder.embed_passages,
+                [chunk.embedding_text() for chunk in to_embed],
+            )
+            if to_embed
+            else []
+        )
+        vectors_by_chunk = {
+            chunk.chunk_id: vector
+            for chunk, vector in zip(to_embed, vectors, strict=True)
+        }
+
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                for chunk, result, needs_embedding in plan:
+                    if needs_embedding:
+                        await cur.execute(
+                            """
+                            INSERT INTO runbook_chunks (
+                                runbook_id, chunk_id, title, service_tag, content,
+                                embedding, last_verified_at, max_age_days, version,
+                                content_hash, change_type
+                            )
+                            VALUES (%s, %s, %s, %s, %s, %s::vector, %s, %s, %s, %s, %s)
+                            ON CONFLICT (chunk_id) DO UPDATE SET
+                                runbook_id = EXCLUDED.runbook_id,
+                                title = EXCLUDED.title,
+                                service_tag = EXCLUDED.service_tag,
+                                content = EXCLUDED.content,
+                                embedding = EXCLUDED.embedding,
+                                last_verified_at = EXCLUDED.last_verified_at,
+                                max_age_days = EXCLUDED.max_age_days,
+                                version = EXCLUDED.version,
+                                content_hash = EXCLUDED.content_hash,
+                                change_type = EXCLUDED.change_type
+                            """,
+                            (
+                                chunk.runbook_id,
+                                chunk.chunk_id,
+                                chunk.title,
+                                chunk.service_tag,
+                                chunk.content,
+                                _vector_literal(vectors_by_chunk[chunk.chunk_id]),
+                                chunk.last_verified_at,
+                                chunk.max_age_days,
+                                result.version,
+                                chunk.content_hash,
+                                chunk.change_type,
+                            ),
+                        )
+                    else:
+                        await cur.execute(
+                            """
+                            UPDATE runbook_chunks
+                            SET runbook_id = %s,
+                                title = %s,
+                                service_tag = %s,
+                                last_verified_at = %s,
+                                max_age_days = %s,
+                                change_type = %s,
+                                content_hash = %s
+                            WHERE chunk_id = %s
+                            """,
+                            (
+                                chunk.runbook_id,
+                                chunk.title,
+                                chunk.service_tag,
+                                chunk.last_verified_at,
+                                chunk.max_age_days,
+                                chunk.change_type,
+                                chunk.content_hash,
+                                chunk.chunk_id,
+                            ),
+                        )
+
+        logger.info(
+            "Ingested %d runbook chunk(s) across %d document(s).",
+            len(plan),
+            len(documents),
+        )
+        return [result for _, result, _ in plan]
 
     async def retrieve(self, query: str) -> RunbookMatch:
         """Return the nearest runbook chunk by pgvector cosine similarity."""
@@ -478,6 +587,22 @@ class Database:
                     ),
                 )
 
+    async def claim_approval(self, thread_id: str) -> bool:
+        """Atomically claim a pending approval; only one caller can win."""
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE approval_audit_logs
+                    SET decision = 'processing'
+                    WHERE thread_id = %s
+                      AND decision = 'pending'
+                    RETURNING id
+                    """,
+                    (thread_id,),
+                )
+                return await cur.fetchone() is not None
+
     async def record_decision(
         self,
         *,
@@ -487,7 +612,7 @@ class Database:
         execution_result: str | None,
         drift_reason: str | None = None,
     ) -> bool:
-        """Finalize a pending audit row exactly once. Returns True if updated."""
+        """Finalize a claimed/pending audit row exactly once. Returns True if updated."""
         if decision not in {"approved", "rejected", "expired"}:
             raise ValueError(f"Unsupported audit decision: {decision!r}")
         async with self.pool.connection() as conn:
@@ -501,7 +626,7 @@ class Database:
                         drift_reason = %s,
                         decided_at = now()
                     WHERE thread_id = %s
-                      AND decision = 'pending'
+                      AND decision IN ('processing', 'pending')
                     """,
                     (
                         decision,
@@ -570,6 +695,7 @@ class InMemoryApprovalAudit:
 
     def __init__(self) -> None:
         self._rows: dict[str, dict[str, Any]] = {}
+        self._lock = asyncio.Lock()
 
     async def record_pending(
         self,
@@ -591,33 +717,43 @@ class InMemoryApprovalAudit:
         runbook_content_hash: str | None = None,
         last_verified_at: str | None = None,
     ) -> None:
-        if thread_id in self._rows:
-            return
-        self._rows[thread_id] = {
-            "id": len(self._rows) + 1,
-            "thread_id": thread_id,
-            "alert": alert,
-            "cost_data": cost_data,
-            "logs_snapshot": logs_snapshot,
-            "runbook_id": runbook_id,
-            "chunk_id": chunk_id,
-            "runbook_passage": runbook_passage,
-            "root_cause": root_cause,
-            "target_service": target_service,
-            "proposed_action": proposed_action,
-            "decision": "pending",
-            "approver_id": None,
-            "expires_at": expires_at,
-            "execution_result": None,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "decided_at": None,
-            "runbook_is_stale": bool(runbook_is_stale),
-            "staleness_warning": staleness_warning,
-            "runbook_version": runbook_version,
-            "runbook_content_hash": runbook_content_hash,
-            "last_verified_at": last_verified_at,
-            "drift_reason": None,
-        }
+        async with self._lock:
+            if thread_id in self._rows:
+                return
+            self._rows[thread_id] = {
+                "id": len(self._rows) + 1,
+                "thread_id": thread_id,
+                "alert": alert,
+                "cost_data": cost_data,
+                "logs_snapshot": logs_snapshot,
+                "runbook_id": runbook_id,
+                "chunk_id": chunk_id,
+                "runbook_passage": runbook_passage,
+                "root_cause": root_cause,
+                "target_service": target_service,
+                "proposed_action": proposed_action,
+                "decision": "pending",
+                "approver_id": None,
+                "expires_at": expires_at,
+                "execution_result": None,
+                "created_at": datetime.now(timezone.utc).isoformat(),
+                "decided_at": None,
+                "runbook_is_stale": bool(runbook_is_stale),
+                "staleness_warning": staleness_warning,
+                "runbook_version": runbook_version,
+                "runbook_content_hash": runbook_content_hash,
+                "last_verified_at": last_verified_at,
+                "drift_reason": None,
+            }
+
+    async def claim_approval(self, thread_id: str) -> bool:
+        """Equivalent to the SQL atomic claim using an asyncio.Lock."""
+        async with self._lock:
+            row = self._rows.get(thread_id)
+            if row is None or row["decision"] != "pending":
+                return False
+            row["decision"] = "processing"
+            return True
 
     async def record_decision(
         self,
@@ -630,15 +766,16 @@ class InMemoryApprovalAudit:
     ) -> bool:
         if decision not in {"approved", "rejected", "expired"}:
             raise ValueError(f"Unsupported audit decision: {decision!r}")
-        row = self._rows.get(thread_id)
-        if row is None or row["decision"] != "pending":
-            return False
-        row["decision"] = decision
-        row["approver_id"] = approver_id
-        row["execution_result"] = execution_result
-        row["drift_reason"] = drift_reason
-        row["decided_at"] = datetime.now(timezone.utc).isoformat()
-        return True
+        async with self._lock:
+            row = self._rows.get(thread_id)
+            if row is None or row["decision"] not in {"pending", "processing"}:
+                return False
+            row["decision"] = decision
+            row["approver_id"] = approver_id
+            row["execution_result"] = execution_result
+            row["drift_reason"] = drift_reason
+            row["decided_at"] = datetime.now(timezone.utc).isoformat()
+            return True
 
     async def get_approval(self, thread_id: str) -> dict[str, Any] | None:
         row = self._rows.get(thread_id)

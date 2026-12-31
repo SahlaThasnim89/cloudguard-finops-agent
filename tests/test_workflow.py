@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
@@ -66,6 +67,9 @@ class FakeMCPTool:
         if self.name == "get_service_logs":
             return self._responses["logs"]
         if self.name == "restart_worker":
+            delay = float(self._responses.get("restart_delay", 0) or 0)
+            if delay:
+                await asyncio.sleep(delay)
             service = args.get("service_name", "")
             return f"Successfully restarted {service}: pod rescheduled."
         raise AssertionError(f"Unexpected MCP tool call: {self.name}")
@@ -74,7 +78,11 @@ class FakeMCPTool:
 @pytest.fixture
 def mcp_state() -> dict[str, Any]:
     """Mutable telemetry responses returned by the fake MCP tools."""
-    return {"cost_data": dict(MOCK_COST_DATA), "logs": MOCK_LOGS}
+    return {
+        "cost_data": dict(MOCK_COST_DATA),
+        "logs": MOCK_LOGS,
+        "restart_delay": 0,
+    }
 
 
 @pytest.fixture
@@ -484,6 +492,47 @@ def test_restart_worker_tool_enforces_allowlist(
         restart_worker("rogue-service")
 
 
+def test_concurrent_approvals_execute_once_and_second_gets_409(
+    client: TestClient,
+    mcp_state: dict[str, Any],
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    data = _start_triage(client)
+    mcp_state["restart_delay"] = 0.1
+    payload = {"thread_id": data["thread_id"], "approved": True}
+
+    def call_approve():
+        return client.post(
+            "/triage/approve", headers=APPROVER_HEADERS, json=payload
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = [future.result() for future in [pool.submit(call_approve) for _ in range(2)]]
+
+    status_codes = sorted(response.status_code for response in responses)
+    assert status_codes == [200, 409], [
+        (response.status_code, response.text) for response in responses
+    ]
+
+    conflict = next(
+        response for response in responses if response.status_code == 409
+    )
+    assert conflict.json()["detail"] == "Approval already claimed or processed"
+
+    success = next(
+        response for response in responses if response.status_code == 200
+    )
+    assert success.json()["status"] == "completed"
+
+    restart_calls = [call for call in mcp_calls if call[0] == "restart_worker"]
+    assert len(restart_calls) == 1
+
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["decision"] == "approved"
+
+
 def test_eval_export_returns_only_completed_decisions(client: TestClient) -> None:
     approved = _start_triage(client)
     rejected = _start_triage(client)
@@ -529,3 +578,108 @@ def test_eval_export_returns_only_completed_decisions(client: TestClient) -> Non
     decisions = {record["thread_id"]: record["decision"] for record in records}
     assert decisions[approved["thread_id"]] == "approved"
     assert decisions[rejected["thread_id"]] == "rejected"
+
+
+def _markdown_runbook(
+    body: str,
+    *,
+    runbook_id: str = "RB-TEST-INGEST",
+    change_type: str = "minor",
+) -> str:
+    return (
+        "---\n"
+        f"runbook_id: {runbook_id}\n"
+        'title: "Test Ingested Runbook"\n'
+        "service_tag: embedding-worker\n"
+        "last_verified_at: 2026-12-20T00:00:00Z\n"
+        "max_age_days: 90\n"
+        f"change_type: {change_type}\n"
+        "---\n\n"
+        f"{body}\n"
+    )
+
+
+def test_runbook_ingest_detects_minor_and_breaking_updates(
+    client: TestClient,
+) -> None:
+    base_body = (
+        "Runbook RB-TEST-INGEST: When embedding-worker hits HTTP 429, call "
+        "`restart_worker` with base=2s, max=60s, and jitter=true. "
+        "Escalate to the billing-sync-worker owner if errors continue."
+    )
+    base_markdown = _markdown_runbook(base_body, change_type="minor")
+
+    # Protected endpoint.
+    assert (
+        client.post("/runbooks/ingest", json={"markdown": base_markdown}).status_code
+        == 401
+    )
+
+    # First ingest creates the chunk.
+    response = client.post(
+        "/runbooks/ingest",
+        headers=AUTH_HEADERS,
+        json={"markdown": base_markdown, "filename": "test.md"},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["documents_processed"] == 1
+    assert data["chunks_processed"] >= 1
+    first = data["results"][0]
+    assert first["runbook_id"] == "RB-TEST-INGEST"
+    assert first["chunk_id"] == "RB-TEST-INGEST::chunk-00"
+    assert first["status"] == "created"
+    assert first["is_breaking"] is False
+    assert first["version"] == 1
+    assert first["content_hash"]
+
+    # Identical re-ingest is unchanged.
+    response = client.post(
+        "/runbooks/ingest",
+        headers=AUTH_HEADERS,
+        json={"markdown": base_markdown},
+    )
+    assert response.status_code == 200
+    assert response.json()["results"][0]["status"] == "unchanged"
+
+    # Minor typo/formatting edit with identical material elements.
+    minor_body = base_body.replace(
+        "When embedding-worker hits", "When the embedding-worker hits"
+    )
+    minor_markdown = _markdown_runbook(minor_body, change_type="minor")
+    response = client.post(
+        "/runbooks/ingest",
+        headers=AUTH_HEADERS,
+        json={"markdown": minor_markdown},
+    )
+    assert response.status_code == 200, response.text
+    minor_result = response.json()["results"][0]
+    assert minor_result["status"] == "minor_update"
+    assert minor_result["is_breaking"] is False
+    assert minor_result["version"] == 2
+
+    # Breaking threshold + command edit, even if frontmatter says minor.
+    breaking_body = minor_body.replace(
+        "base=2s, max=60s", "base=5s, max=60s"
+    ).replace("`restart_worker`", "`delete_worker`")
+    breaking_markdown = _markdown_runbook(breaking_body, change_type="minor")
+    response = client.post(
+        "/runbooks/ingest",
+        headers=AUTH_HEADERS,
+        json={"markdown": breaking_markdown},
+    )
+    assert response.status_code == 200, response.text
+    breaking_result = response.json()["results"][0]
+    assert breaking_result["status"] == "breaking_update"
+    assert breaking_result["is_breaking"] is True
+    assert breaking_result["version"] == 3
+    assert "numeric thresholds" in breaking_result["detail"]
+    assert "CLI/tool commands" in breaking_result["detail"]
+
+    # Persisted chunk reflects the latest version and content hash.
+    runtime = client.app.state.runtime
+    current = asyncio.run(runtime.runbooks.get_chunk("RB-TEST-INGEST::chunk-00"))
+    assert current is not None
+    assert current.version == 3
+    assert "base=5s" in current.content
+    assert current.content_hash == breaking_result["content_hash"]
