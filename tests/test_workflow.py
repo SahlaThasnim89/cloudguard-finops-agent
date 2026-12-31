@@ -10,17 +10,22 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
+import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from urllib.parse import urlencode
 
 import pytest
 from fastapi.testclient import TestClient
 
 import app.agent as agent_module
 import app.main as main_module
+import app.slack as slack_module
 from app.runbooks import InMemoryRunbooks
 
 API_KEY = "test-cloudguard-key"
@@ -114,6 +119,9 @@ def client(
     monkeypatch.setenv(
         "ALLOWED_SERVICES", "embedding-worker,billing-sync-worker,api-gateway"
     )
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "")
+    monkeypatch.setenv("SLACK_APPROVAL_CHANNEL", "")
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", "")
     with TestClient(main_module.app) as test_client:
         yield test_client
 
@@ -531,6 +539,174 @@ def test_concurrent_approvals_execute_once_and_second_gets_409(
         f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
     ).json()[0]
     assert audit["decision"] == "approved"
+
+
+SLACK_SECRET = "test-slack-signing-secret"
+
+
+def _slack_payload(
+    thread_id: str,
+    *,
+    action_id: str = "approve_remediation",
+    user_id: str = "U12345",
+    username: str = "sahla",
+) -> dict[str, Any]:
+    return {
+        "type": "block_actions",
+        "user": {"id": user_id, "username": username},
+        "actions": [{"action_id": action_id, "value": thread_id}],
+        "response_url": "https://hooks.slack.test/commands/123",
+    }
+
+
+def _slack_form_body(payload: dict[str, Any]) -> str:
+    return urlencode({"payload": json.dumps(payload)})
+
+
+def _slack_signature(body: str, timestamp: int) -> str:
+    base = f"v0:{timestamp}:{body}".encode("utf-8")
+    return "v0=" + hmac.new(
+        SLACK_SECRET.encode("utf-8"), base, hashlib.sha256
+    ).hexdigest()
+
+
+def _slack_headers(body: str, timestamp: int, signature: str | None = None) -> dict[str, str]:
+    return {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Slack-Request-Timestamp": str(timestamp),
+        "X-Slack-Signature": signature or _slack_signature(body, timestamp),
+    }
+
+
+def test_slack_approval_notification_contains_block_kit_actions(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[dict[str, Any]] = []
+
+    async def fake_send(**kwargs: Any) -> dict[str, Any]:
+        sent.append(kwargs)
+        return {"ok": True, "ts": "1.1"}
+
+    monkeypatch.setattr(slack_module, "send_approval_request", fake_send)
+    data = _start_triage(client)
+
+    assert len(sent) == 1
+    payload = sent[0]
+    assert payload["thread_id"] == data["thread_id"]
+    assert payload["target_service"] == "embedding-worker"
+    assert payload["runbook_id"] == "RB-429-RETRY-LOOP"
+    assert payload["chunk_id"] == "RB-429-RETRY-LOOP::chunk-00"
+    assert payload["expires_at"] == data["expires_at"]
+
+    blocks = slack_module.build_approval_blocks(**payload)
+    actions_block = next(block for block in blocks if block["type"] == "actions")
+    elements = actions_block["elements"]
+    assert [element["action_id"] for element in elements] == [
+        "approve_remediation",
+        "reject_remediation",
+    ]
+    assert all(element["value"] == data["thread_id"] for element in elements)
+    serialized = json.dumps(blocks)
+    assert "Approve Remediation" in serialized
+    assert "Reject" in serialized
+    assert "RB-429-RETRY-LOOP" in serialized
+
+
+def test_slack_signature_rejects_invalid_and_old_timestamps(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", SLACK_SECRET)
+    data = _start_triage(client)
+    body = _slack_form_body(_slack_payload(data["thread_id"]))
+    now = int(time.time())
+
+    # Missing signature headers -> 401.
+    response = client.post(
+        "/slack/interactions",
+        content=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert response.status_code == 401
+
+    # Invalid signature -> 401.
+    response = client.post(
+        "/slack/interactions",
+        content=body,
+        headers=_slack_headers(body, now, signature="v0=deadbeef"),
+    )
+    assert response.status_code == 401
+
+    # Validly signed but older than 5 minutes -> 401.
+    old_timestamp = now - 600
+    response = client.post(
+        "/slack/interactions",
+        content=body,
+        headers=_slack_headers(body, old_timestamp),
+    )
+    assert response.status_code == 401
+
+    assert not [call for call in mcp_calls if call[0] == "restart_worker"]
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["decision"] == "pending"
+
+
+def test_slack_button_click_approves_executes_and_updates_message(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", SLACK_SECRET)
+    updates: list[tuple[str | None, str, dict[str, Any]]] = []
+
+    async def fake_update(
+        response_url: str | None, outcome_text: str, **kwargs: Any
+    ) -> bool:
+        updates.append((response_url, outcome_text, kwargs))
+        return True
+
+    monkeypatch.setattr(slack_module, "update_slack_response", fake_update)
+    data = _start_triage(client)
+    payload = _slack_payload(
+        data["thread_id"],
+        action_id="approve_remediation",
+        user_id="U12345",
+        username="sahla",
+    )
+    body = _slack_form_body(payload)
+    timestamp = int(time.time())
+
+    response = client.post(
+        "/slack/interactions",
+        content=body,
+        headers=_slack_headers(body, timestamp),
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["ok"] is True
+    assert result["outcome"] == "approved"
+    assert result["outcome_text"] == "Approved & Executed"
+    assert result["http_status"] == 200
+    assert result["approver_id"] == "slack:U12345:@sahla"
+
+    restart_calls = [call for call in mcp_calls if call[0] == "restart_worker"]
+    assert len(restart_calls) == 1
+
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["decision"] == "approved"
+    assert audit["approver_id"] == "slack:U12345:@sahla"
+    assert "Successfully restarted embedding-worker" in audit["execution_result"]
+
+    assert updates
+    assert updates[0][0] == payload["response_url"]
+    assert updates[0][1] == "Approved & Executed"
+    assert updates[0][2]["approver_id"] == "slack:U12345:@sahla"
+    assert updates[0][2]["thread_id"] == data["thread_id"]
 
 
 def test_eval_export_returns_only_completed_decisions(client: TestClient) -> None:

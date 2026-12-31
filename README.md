@@ -173,6 +173,34 @@ uv run python scripts/export_evals.py
 | `X-Approver-Id` | Required non-empty header on `/triage/approve` (`400` if missing/blank). Persisted as `approver_id` in `approval_audit_logs`; identity in the JSON body is ignored. |
 | `ALLOWED_SERVICES` | Comma-separated allowlist (default `embedding-worker,billing-sync-worker,api-gateway`) enforced in `execute_node` and again in MCP `restart_worker` before any remediation runs. |
 | Prompt injection | Alert, cost data, and logs are wrapped in `<untrusted_telemetry>...</untrusted_telemetry>` with delimiter escaping; the system prompt instructs the model to treat the block strictly as diagnostic data, never instructions or policy overrides. |
+| Slack webhook | `POST /slack/interactions` verifies `X-Slack-Signature` + `X-Slack-Request-Timestamp` against `SLACK_SIGNING_SECRET` (5-minute window), derives `approver_id` from the verified Slack user, and shares the same atomic claim, TTL, and drift guards as `/triage/approve`. |
+
+## Slack Interactive Approvals (Optional)
+
+Configure these in `.env`:
+
+```bash
+SLACK_BOT_TOKEN=xoxb-...
+SLACK_SIGNING_SECRET=...
+SLACK_APPROVAL_CHANNEL=#cloudguard-approvals
+```
+
+- When `SLACK_BOT_TOKEN` and `SLACK_APPROVAL_CHANNEL` are set, pausing at
+  `interrupt()` posts a Block Kit approval message showing the alert summary,
+  correlated cost spike, target service, matched `runbook_id` / `chunk_id` /
+  staleness warning, expiry timestamp, and **Approve Remediation** / **Reject**
+  buttons (`action_id="approve_remediation"` / `"reject_remediation"`).
+- Button clicks are sent by Slack to `POST /slack/interactions`. The endpoint
+  verifies `X-Slack-Signature` and `X-Slack-Request-Timestamp` using
+  `hmac.compare_digest` against `SLACK_SIGNING_SECRET` (401 for bad signatures
+  or timestamps older than 5 minutes), uses the verified Slack user identity as
+  `approver_id` (e.g. `slack:U12345:@sahla`), and routes through the exact same
+  atomic claim, 410 expiry check, and 409 drift guard as `/triage/approve`.
+- The original Slack message is updated via `response_url` with the final
+  outcome: **Approved & Executed**, **Rejected**, **Expired**, or **Aborted due
+  to Runbook/State Drift**.
+- If `SLACK_BOT_TOKEN` / `SLACK_APPROVAL_CHANNEL` are unset, notifications are
+  skipped gracefully and nothing changes for the REST workflow.
 
 ## Testing & CI
 

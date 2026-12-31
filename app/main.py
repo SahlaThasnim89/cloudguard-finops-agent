@@ -20,6 +20,7 @@ from fastapi.security import APIKeyHeader
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
+from app import slack as slack_module
 from app.agent import compute_expires_at
 from app.config import get_api_key
 from app.ingest import load_runbook_markdown_files, parse_markdown_runbook
@@ -278,6 +279,101 @@ async def _finalize_audit(
         logger.exception("Failed to finalize audit record for thread %s", thread_id)
 
 
+async def _process_approval_decision(
+    runtime: Runtime,
+    *,
+    thread_id: str,
+    approved: bool,
+    approver_id: str,
+) -> tuple[int, dict[str, Any]]:
+    """Shared atomic approval flow for REST and Slack callers.
+
+    Returns (http_status_code, body_dict). Both callers get identical atomic
+    claim, TTL expiry (410), and pre-execution drift guard (409) behavior.
+    """
+    config = {"configurable": {"thread_id": thread_id}}
+    existing = await runtime.audit.get_approval(thread_id)
+    if existing is not None and existing.get("decision") != "pending":
+        return 409, {"detail": "Approval already claimed or processed"}
+
+    snapshot = await runtime.graph.aget_state(config)
+    if not snapshot.created_at or not snapshot.interrupts:
+        return 404, {
+            "detail": f"Thread '{thread_id}' was not found or is not awaiting approval."
+        }
+
+    expires_at = (snapshot.values or {}).get("expires_at")
+    if _is_expired(expires_at):
+        claimed = await runtime.audit.claim_approval(thread_id)
+        if not claimed:
+            return 409, {"detail": "Approval already claimed or processed"}
+        await _finalize_audit(
+            runtime,
+            thread_id=thread_id,
+            decision="expired",
+            approver_id=approver_id,
+            execution_result="Approval window expired before operator decision",
+        )
+        return 410, {
+            "detail": f"Approval window for thread '{thread_id}' expired at {expires_at}."
+        }
+
+    claimed = await runtime.audit.claim_approval(thread_id)
+    if not claimed:
+        return 409, {"detail": "Approval already claimed or processed"}
+
+    result = await runtime.graph.ainvoke(Command(resume=approved), config=config)
+    approved_result = bool(result.get("approved", False))
+    execution_aborted = bool(result.get("execution_aborted", False))
+    drift_reason = result.get("drift_reason")
+
+    if execution_aborted:
+        status: Literal["completed", "rejected", "aborted_drift"] = "aborted_drift"
+    else:
+        status = "completed" if approved_result else "rejected"
+    decision = "approved" if approved_result else "rejected"
+    execution_result = result.get("execution_result", "")
+
+    await _finalize_audit(
+        runtime,
+        thread_id=thread_id,
+        decision=decision,
+        approver_id=approver_id,
+        execution_result=execution_result,
+        drift_reason=drift_reason,
+    )
+
+    response = ApprovalResponse(
+        thread_id=thread_id,
+        status=status,
+        approved=approved_result,
+        execution_result=execution_result,
+        drift_reason=drift_reason,
+    )
+    if execution_aborted:
+        return 409, response.model_dump()
+    return 200, response.model_dump()
+
+
+def _slack_outcome(status_code: int, body: dict[str, Any]) -> tuple[str, str]:
+    """Map an approval result to a Slack outcome key and display label."""
+    status = body.get("status")
+    if status_code == 200:
+        if status == "completed":
+            return "approved", "Approved & Executed"
+        if status == "rejected":
+            return "rejected", "Rejected"
+    if status_code == 410:
+        return "expired", "Expired"
+    if status_code == 409 and status == "aborted_drift":
+        return "aborted_drift", "Aborted due to Runbook/State Drift"
+    if status_code == 409:
+        return "already_processed", "Already Claimed or Processed"
+    if status_code == 404:
+        return "not_found", "Thread Not Found"
+    return "error", "Error"
+
+
 @app.get("/health", response_model=HealthResponse)
 async def health() -> HealthResponse:
     """Return service liveness status."""
@@ -354,80 +450,75 @@ async def approve_triage(
 ) -> Any:
     """Resume an interrupted thread; reject expired approvals (410) or drift (409)."""
     runtime = _runtime(request)
-    config = {"configurable": {"thread_id": payload.thread_id}}
-    existing = await runtime.audit.get_approval(payload.thread_id)
-    if existing is not None and existing.get("decision") != "pending":
-        raise HTTPException(
-            status_code=409,
-            detail="Approval already claimed or processed",
-        )
-
-    snapshot = await runtime.graph.aget_state(config)
-
-    if not snapshot.created_at or not snapshot.interrupts:
-        raise HTTPException(
-            status_code=404,
-            detail=f"Thread '{payload.thread_id}' was not found or is not awaiting approval.",
-        )
-
-    expires_at = (snapshot.values or {}).get("expires_at")
-    if _is_expired(expires_at):
-        claimed = await runtime.audit.claim_approval(payload.thread_id)
-        if not claimed:
-            raise HTTPException(
-                status_code=409,
-                detail="Approval already claimed or processed",
-            )
-        await _finalize_audit(
-            runtime,
-            thread_id=payload.thread_id,
-            decision="expired",
-            approver_id=approver_id,
-            execution_result="Approval window expired before operator decision",
-        )
-        raise HTTPException(
-            status_code=410,
-            detail=f"Approval window for thread '{payload.thread_id}' expired at {expires_at}.",
-        )
-
-    claimed = await runtime.audit.claim_approval(payload.thread_id)
-    if not claimed:
-        raise HTTPException(
-            status_code=409,
-            detail="Approval already claimed or processed",
-        )
-
-    result = await runtime.graph.ainvoke(Command(resume=payload.approved), config=config)
-    approved = bool(result.get("approved", False))
-    execution_aborted = bool(result.get("execution_aborted", False))
-    drift_reason = result.get("drift_reason")
-
-    if execution_aborted:
-        status: Literal["completed", "rejected", "aborted_drift"] = "aborted_drift"
-    else:
-        status = "completed" if approved else "rejected"
-    decision = "approved" if approved else "rejected"
-    execution_result = result.get("execution_result", "")
-
-    await _finalize_audit(
+    status_code, body = await _process_approval_decision(
         runtime,
         thread_id=payload.thread_id,
-        decision=decision,
+        approved=payload.approved,
         approver_id=approver_id,
-        execution_result=execution_result,
-        drift_reason=drift_reason,
+    )
+    if status_code == 200:
+        return ApprovalResponse(**body)
+    if status_code == 409 and body.get("status") == "aborted_drift":
+        return JSONResponse(status_code=409, content=body)
+    raise HTTPException(
+        status_code=status_code,
+        detail=body.get("detail", "Approval failed"),
     )
 
-    response = ApprovalResponse(
-        thread_id=payload.thread_id,
-        status=status,
+
+@app.post("/slack/interactions")
+async def slack_interactions(request: Request) -> JSONResponse:
+    """Handle cryptographically verified Slack interactive approval buttons."""
+    raw_body = await request.body()
+    timestamp = request.headers.get("X-Slack-Request-Timestamp")
+    signature = request.headers.get("X-Slack-Signature")
+    if not slack_module.verify_slack_signature(raw_body, timestamp, signature):
+        raise HTTPException(
+            status_code=401, detail="Invalid or expired Slack signature"
+        )
+
+    try:
+        payload = slack_module.parse_slack_interaction_payload(
+            raw_body, request.headers.get("content-type")
+        )
+        thread_id, approved, response_url, approver_id = (
+            slack_module.extract_slack_decision(payload)
+        )
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    runtime = _runtime(request)
+    status_code, outcome_body = await _process_approval_decision(
+        runtime,
+        thread_id=thread_id,
         approved=approved,
-        execution_result=execution_result,
-        drift_reason=drift_reason,
+        approver_id=approver_id,
     )
-    if execution_aborted:
-        return JSONResponse(status_code=409, content=response.model_dump())
-    return response
+    outcome_key, outcome_text = _slack_outcome(status_code, outcome_body)
+    detail = (
+        outcome_body.get("drift_reason")
+        or outcome_body.get("execution_result")
+        or outcome_body.get("detail")
+    )
+    await slack_module.update_slack_response(
+        response_url,
+        outcome_text,
+        detail=detail,
+        thread_id=thread_id,
+        approver_id=approver_id,
+    )
+    return JSONResponse(
+        status_code=200,
+        content={
+            "ok": True,
+            "outcome": outcome_key,
+            "outcome_text": outcome_text,
+            "http_status": status_code,
+            "thread_id": thread_id,
+            "approver_id": approver_id,
+            "detail": detail,
+        },
+    )
 
 
 @app.post(

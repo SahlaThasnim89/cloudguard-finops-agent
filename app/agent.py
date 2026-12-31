@@ -422,8 +422,9 @@ async def approval_gate_node(
     """
     expires_at = state.get("expires_at") or compute_expires_at()
 
+    created_pending = False
     if audit is not None:
-        await audit.record_pending(
+        created_pending = await audit.record_pending(
             thread_id=state.get("thread_id") or "unknown",
             alert=state.get("alert", ""),
             cost_data=state.get("cost_data") or {},
@@ -441,6 +442,23 @@ async def approval_gate_node(
             runbook_content_hash=state.get("runbook_content_hash"),
             last_verified_at=state.get("last_verified_at"),
         )
+
+    if created_pending:
+        try:
+            from app.slack import send_approval_request
+
+            await send_approval_request(
+                thread_id=state.get("thread_id") or "",
+                alert=state.get("alert", ""),
+                cost_data=state.get("cost_data") or {},
+                target_service=state.get("target_service", ""),
+                runbook_id=state.get("runbook_id"),
+                chunk_id=state.get("chunk_id"),
+                staleness_warning=state.get("staleness_warning"),
+                expires_at=expires_at,
+            )
+        except Exception as exc:
+            logger.warning("Slack approval notification skipped: %s", exc)
 
     decision = interrupt(
         {

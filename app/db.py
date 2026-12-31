@@ -546,7 +546,7 @@ class Database:
         runbook_version: int | None = None,
         runbook_content_hash: str | None = None,
         last_verified_at: str | None = None,
-    ) -> None:
+    ) -> bool:
         """Insert a pending audit row; idempotent because the graph node reruns on resume."""
         cost_json = json.dumps(cost_data) if cost_data is not None else None
         async with self.pool.connection() as conn:
@@ -566,6 +566,7 @@ class Database:
                         %s, %s, %s, %s, %s::timestamptz
                     )
                     ON CONFLICT (thread_id) DO NOTHING
+                    RETURNING id
                     """,
                     (
                         thread_id,
@@ -586,6 +587,7 @@ class Database:
                         last_verified_at,
                     ),
                 )
+                return await cur.fetchone() is not None
 
     async def claim_approval(self, thread_id: str) -> bool:
         """Atomically claim a pending approval; only one caller can win."""
@@ -716,10 +718,10 @@ class InMemoryApprovalAudit:
         runbook_version: int | None = None,
         runbook_content_hash: str | None = None,
         last_verified_at: str | None = None,
-    ) -> None:
+    ) -> bool:
         async with self._lock:
             if thread_id in self._rows:
-                return
+                return False
             self._rows[thread_id] = {
                 "id": len(self._rows) + 1,
                 "thread_id": thread_id,
@@ -745,6 +747,7 @@ class InMemoryApprovalAudit:
                 "last_verified_at": last_verified_at,
                 "drift_reason": None,
             }
+            return True
 
     async def claim_approval(self, thread_id: str) -> bool:
         """Equivalent to the SQL atomic claim using an asyncio.Lock."""
