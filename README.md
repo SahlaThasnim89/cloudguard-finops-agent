@@ -20,6 +20,46 @@ In cloud-native environments, sudden billing spikes (e.g., runaway retry loops o
 - **Automated Tests & CI:** `tests/test_workflow.py` covers the HITL pause/resume flow, approval/rejection, expiry, authentication, allowlist enforcement, and eval export; GitHub Actions runs `uv sync` and `uv run pytest` on every push and pull request.
 - **Async API:** Exposes endpoints via FastAPI for triggering triage runs, approving/rejecting proposed fixes (`410 Gone` for expired approvals), exporting golden evals, and reading the audit record.
 
+## MCP Telemetry & Remediation Handlers
+
+The MCP tool schemas are production-shaped, but the current handler bodies are
+explicitly simulated so the workflow can be developed without cloud credentials.
+
+| MCP Tool | Status | What it does today |
+| --- | --- | --- |
+| `get_cost_spike` | **Simulated by default; live read-only optional** | Returns a realistic mock AWS cost-spike payload (Bedrock/EC2 spend `$45 -> $310`) in default `mock` mode. With `AWS_TELEMETRY_MODE=aws_readonly`, queries AWS Cost Explorer (`ce:GetCostAndUsage`) for daily spend anomalies. |
+| `get_service_logs` | **Simulated by default; live read-only optional** | Returns a fixed HTTP 429 retry-loop log excerpt in `mock` mode. With `AWS_TELEMETRY_MODE=aws_readonly`, queries CloudWatch Logs (`logs:FilterLogEvents`) for recent `ERROR` / `429` events in `AWS_LOG_GROUP` (default `/aws/cloudguard/<service_name>`). |
+| `restart_worker` | **DRY_RUN=true by default** | Enforces the `ALLOWED_SERVICES` allowlist and returns a simulated confirmation unless `DRY_RUN=false` is explicitly set; only then (with `aws_readonly` + `AWS_RESTART_INSTANCE_IDS`) does it send an AWS SSM restart command. |
+
+## Architecture — CloudGuard as an Agent Governance Gateway
+
+```mermaid
+flowchart LR
+    A["External AI Agents<br/>LangGraph · Claude Code<br/>CrewAI · MCP clients"] -->|"POST /gate/evaluate<br/>X-API-Key"| B["ALLOWED_SERVICES<br/>check"]
+    B -->|blocked| B1["403 Forbidden"]
+    B -->|allowed| C["Runbook Grounding<br/>pgvector / keyword + staleness"]
+    C --> D["LangGraph interrupt()<br/>pending approval_audit_logs<br/>+ Slack Block Kit card"]
+    D --> E{"Human decision<br/>REST /triage/approve<br/>or signed Slack button"}
+    E -->|reject| F["Rejected audit outcome"]
+    E -->|approve| G["Atomic claim + 410 TTL<br/>+ chunk drift + live recovery guard"]
+    G -->|breaking drift / recovered| H["409 aborted_drift<br/>update Slack message"]
+    G -->|clear| I["MCP restart_worker<br/>DRY_RUN=true by default"]
+    I --> J["Final immutable audit<br/>+ Slack outcome update"]
+    T["Internal /triage alert"] --> K["MCP telemetry<br/>mock or aws_readonly<br/>+ runbook grounding"]
+    K --> D
+```
+
+- **Generic gateway:** any external agent submits
+  `POST /gate/evaluate` with `{agent_id, target_service, proposed_action, context}`
+  (API-key protected). CloudGuard enforces `ALLOWED_SERVICES`, grounds the action
+  in the matched runbook chunk (with staleness metadata), pauses at `interrupt()`
+  with an `approval_audit_logs` pending row + optional Slack approval card, and
+  applies the same atomic claim/TTL/chunk-drift/live-recovery checks before
+  executing the tool on resume.
+- **Backward compatible:** `/triage` keeps its existing autonomous
+  telemetry → proposal → approval → execute path; both flows share the same
+  governance, audit, and approval endpoints.
+
 ## Tech Stack
 
 - **Orchestration & LLM Layer:** LangGraph, LangChain, Anthropic / OpenAI / AWS Bedrock
@@ -39,12 +79,13 @@ uv sync
 
 ### 2. Choose a Database Setup
 
-**Option A — Local PostgreSQL with Docker (recommended for local dev)**
+**Option A — Docker Compose (Postgres + API)**
 
 ```bash
-docker compose up -d
-# Starts pgvector/pgvector:pg16 on localhost:5432
-# database=cloudguard user=cloudguard password=cloudguard
+docker compose up -d --build
+# Starts Postgres (pgvector/pgvector:pg16) on localhost:5432 and the API on localhost:8001.
+# To run the API locally with uv instead, start only the database:
+#   docker compose up -d postgres
 ```
 
 **Option B — Neon (hosted Postgres with pgvector)**
@@ -90,7 +131,8 @@ cp .env.example .env
 ### 4. Run the MCP Server & FastAPI Backend
 
 ```bash
-# Start the FastAPI service on port 8001 (connects to the MCP tool server automatically)
+# If you used `docker compose up -d --build`, the API is already running on port 8001.
+# Otherwise start it locally (connects to the MCP tool server automatically):
 uv run uvicorn app.main:app --reload --port 8001
 ```
 
@@ -102,6 +144,18 @@ curl -X POST http://localhost:8001/triage \
   -H "X-API-Key: dev-cloudguard-key" \
   -d '{"alert": "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"}'
 ```
+
+Or govern a proposed tool call from any external agent:
+
+```bash
+curl -X POST http://localhost:8001/gate/evaluate \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: dev-cloudguard-key" \
+  -d '{"agent_id": "sre-bot", "target_service": "embedding-worker", "proposed_action": "restart_worker", "context": "HTTP 429 retry loop on embedding worker"}'
+```
+
+Both return a `thread_id` paused at the approval gate; approve with
+`/triage/approve` (or a Slack button) using the same headers as below.
 
 Inspect the returned `thread_id`, `runbook_id`, `chunk_id`, `runbook_passage`, and `expires_at`, then resume execution. The approver identity comes from the `X-Approver-Id` header (required, non-empty):
 
@@ -160,6 +214,49 @@ uv run python scripts/export_evals.py
 | `X-Approver-Id` | Required non-empty header on `/triage/approve` (`400` if missing/blank). Persisted as `approver_id` in `approval_audit_logs`; identity in the JSON body is ignored. |
 | `ALLOWED_SERVICES` | Comma-separated allowlist (default `embedding-worker,billing-sync-worker,api-gateway`) enforced in `execute_node` and again in MCP `restart_worker` before any remediation runs. |
 | Prompt injection | Alert, cost data, and logs are wrapped in `<untrusted_telemetry>...</untrusted_telemetry>` with delimiter escaping; the system prompt instructs the model to treat the block strictly as diagnostic data, never instructions or policy overrides. |
+| Slack webhook | `POST /slack/interactions` verifies `X-Slack-Signature` + `X-Slack-Request-Timestamp` against `SLACK_SIGNING_SECRET` (5-minute window), derives `approver_id` from the verified Slack user, and shares the same atomic claim, TTL, and drift guards as `/triage/approve`. |
+
+## Slack Interactive Approvals (Optional)
+
+Configure these in `.env`:
+
+```bash
+SLACK_BOT_TOKEN=xoxb-...
+SLACK_SIGNING_SECRET=...
+SLACK_APPROVAL_CHANNEL=#cloudguard-approvals
+```
+
+- When `SLACK_BOT_TOKEN` and `SLACK_APPROVAL_CHANNEL` are set, pausing at
+  `interrupt()` posts a Block Kit approval message showing the alert summary,
+  correlated cost spike, target service, matched `runbook_id` / `chunk_id` /
+  staleness warning, expiry timestamp, and **Approve Remediation** / **Reject**
+  buttons (`action_id="approve_remediation"` / `"reject_remediation"`).
+- Button clicks are sent by Slack to `POST /slack/interactions`. The endpoint
+  verifies `X-Slack-Signature` and `X-Slack-Request-Timestamp` using
+  `hmac.compare_digest` against `SLACK_SIGNING_SECRET` (401 for bad signatures
+  or timestamps older than 5 minutes), uses the verified Slack user identity as
+  `approver_id` (e.g. `slack:U12345:@sahla`), and routes through the exact same
+  atomic claim, 410 expiry check, and 409 drift guard as `/triage/approve`.
+- The original Slack message is updated via `response_url` with the final
+  outcome: **Approved & Executed**, **Rejected**, **Expired**, or **Aborted due
+  to Runbook/State Drift**.
+- If `SLACK_BOT_TOKEN` / `SLACK_APPROVAL_CHANNEL` are unset, notifications are
+  skipped gracefully and nothing changes for the REST workflow.
+
+## Optional Live Read-Only AWS Telemetry
+
+Default `AWS_TELEMETRY_MODE=mock` keeps the demo offline. Set
+`AWS_TELEMETRY_MODE=aws_readonly` with least-privilege read-only IAM
+(`ce:GetCostAndUsage`, `logs:FilterLogEvents`) to query:
+
+- **Cost Explorer** — `get_cost_spike` compares the latest day's daily
+  `UnblendedCost` per service against the prior baseline and reports the largest anomaly.
+- **CloudWatch Logs** — `get_service_logs` calls `FilterLogEvents` for `?ERROR ?429`
+  in `AWS_LOG_GROUP` (default `/aws/cloudguard/<service_name>`).
+
+`restart_worker` remains simulated under `DRY_RUN=true` (default). Only when
+`DRY_RUN=false` is explicitly set together with `aws_readonly` and
+`AWS_RESTART_INSTANCE_IDS` does it send an SSM `send_command` restart request.
 
 ## Testing & CI
 

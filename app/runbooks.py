@@ -6,7 +6,7 @@ import hashlib
 import re
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
-from typing import Protocol, Sequence
+from typing import Any, Protocol, Sequence
 
 GENERIC_GUIDANCE = (
     "No exact runbook match found. Follow standard incident protocol: "
@@ -247,6 +247,7 @@ class InMemoryRunbooks:
     def __init__(self, entries: Sequence[Runbook] = DEFAULT_RUNBOOKS) -> None:
         self._entries = tuple(entries)
         self._chunks = build_runbook_chunks(self._entries)
+        self._ingested: dict[str, Any] = {}
 
     @staticmethod
     def _match_from_chunk(chunk: RunbookChunk) -> RunbookMatch:
@@ -267,10 +268,87 @@ class InMemoryRunbooks:
             last_verified_at=last_verified_at,
         )
 
+    @staticmethod
+    def _match_from_ingested(chunk: Any) -> RunbookMatch:
+        return RunbookMatch(
+            runbook_id=chunk.runbook_id,
+            chunk_id=chunk.chunk_id,
+            title=chunk.title,
+            content=chunk.content,
+            service_tag=chunk.service_tag,
+            version=chunk.version,
+            max_age_days=chunk.max_age_days,
+            change_type=chunk.change_type,
+            content_hash=chunk.content_hash,
+            last_verified_at=chunk.last_verified_at.isoformat(),
+        )
+
+    def _retrieve_ingested(self, query: str) -> RunbookMatch | None:
+        if not self._ingested:
+            return None
+        query_tokens = {
+            token
+            for token in re.findall(r"[a-z0-9]+", query.lower())
+            if len(token) > 3
+        }
+        best_chunk: Any | None = None
+        best_score = 0
+        for chunk in self._ingested.values():
+            haystack = f"{chunk.title} {chunk.service_tag} {chunk.content}".lower()
+            tokens = set(re.findall(r"[a-z0-9]+", haystack))
+            score = len(query_tokens & tokens)
+            if score > best_score:
+                best_score = score
+                best_chunk = chunk
+        return self._match_from_ingested(best_chunk) if best_chunk else None
+
+    async def ingest_runbooks(self, documents: Sequence[Any]) -> list[Any]:
+        """Upsert parsed Markdown runbooks into the in-memory chunk store."""
+        from dataclasses import replace
+
+        from app.ingest import IngestResult, classify_ingested_chunk
+
+        results: list[IngestResult] = []
+        for document in documents:
+            for chunk in document.chunks:
+                ingested_existing = self._ingested.get(chunk.chunk_id)
+                existing_content: str | None = None
+                existing_version: int | None = None
+                if ingested_existing is not None:
+                    existing_content = ingested_existing.content
+                    existing_version = ingested_existing.version
+                else:
+                    default_chunk = next(
+                        (c for c in self._chunks if c.chunk_id == chunk.chunk_id),
+                        None,
+                    )
+                    if default_chunk is not None:
+                        existing_content = default_chunk.content
+                        existing_version = default_chunk.version
+
+                status, is_breaking, version, detail = classify_ingested_chunk(
+                    existing_content, existing_version, chunk
+                )
+                self._ingested[chunk.chunk_id] = replace(chunk, version=version)
+                results.append(
+                    IngestResult(
+                        runbook_id=chunk.runbook_id,
+                        chunk_id=chunk.chunk_id,
+                        status=status,
+                        is_breaking=is_breaking,
+                        change_type=chunk.change_type,
+                        version=version,
+                        content_hash=chunk.content_hash,
+                        detail=detail,
+                    )
+                )
+        return results
+
     async def retrieve(self, query: str) -> RunbookMatch:
         entry, _ = best_keyword_match(query, self._entries)
         if entry is None:
-            return NO_MATCH
+            ingested_match = self._retrieve_ingested(query)
+            return ingested_match or NO_MATCH
 
         last_verified_at = (
             datetime.now(timezone.utc) - timedelta(days=entry.last_verified_days_ago)
@@ -303,9 +381,16 @@ class InMemoryRunbooks:
             if hits > best_hits:
                 best_hits = hits
                 best_index = index
-        return self._match_from_chunk(chunks[best_index])
+        chunk = chunks[best_index]
+        ingested = self._ingested.get(chunk.chunk_id)
+        if ingested is not None:
+            return self._match_from_ingested(ingested)
+        return self._match_from_chunk(chunk)
 
     async def get_chunk(self, chunk_id: str) -> RunbookMatch | None:
+        ingested = self._ingested.get(chunk_id)
+        if ingested is not None:
+            return self._match_from_ingested(ingested)
         for chunk in self._chunks:
             if chunk.chunk_id == chunk_id:
                 return self._match_from_chunk(chunk)

@@ -31,12 +31,12 @@ from pydantic import BaseModel, Field
 
 from app.config import (
     PROJECT_ROOT,
-    get_allowed_services,
     get_approval_ttl_hours,
     is_service_allowed,
     is_valid_api_key,
     load_env,
 )
+from app.materiality import classify_chunk_drift
 from app.runbooks import InMemoryRunbooks, RunbookMatch, RunbookRetriever
 
 logger = logging.getLogger(__name__)
@@ -51,6 +51,9 @@ class TriageState(TypedDict):
     """Shared state passed across the CloudGuard triage workflow nodes."""
 
     alert: str
+    mode: NotRequired[str]
+    agent_id: NotRequired[str]
+    context: NotRequired[str]
     thread_id: NotRequired[str]
     cost_data: NotRequired[dict[str, Any]]
     logs: NotRequired[str]
@@ -422,8 +425,9 @@ async def approval_gate_node(
     """
     expires_at = state.get("expires_at") or compute_expires_at()
 
+    created_pending = False
     if audit is not None:
-        await audit.record_pending(
+        created_pending = await audit.record_pending(
             thread_id=state.get("thread_id") or "unknown",
             alert=state.get("alert", ""),
             cost_data=state.get("cost_data") or {},
@@ -441,6 +445,23 @@ async def approval_gate_node(
             runbook_content_hash=state.get("runbook_content_hash"),
             last_verified_at=state.get("last_verified_at"),
         )
+
+    if created_pending:
+        try:
+            from app.slack import send_approval_request
+
+            await send_approval_request(
+                thread_id=state.get("thread_id") or "",
+                alert=state.get("alert", ""),
+                cost_data=state.get("cost_data") or {},
+                target_service=state.get("target_service", ""),
+                runbook_id=state.get("runbook_id"),
+                chunk_id=state.get("chunk_id"),
+                staleness_warning=state.get("staleness_warning"),
+                expires_at=expires_at,
+            )
+        except Exception as exc:
+            logger.warning("Slack approval notification skipped: %s", exc)
 
     decision = interrupt(
         {
@@ -470,16 +491,6 @@ async def approval_gate_node(
 
     return {"approved": approved, "expires_at": expires_at}
 
-
-_NUMBER_RE = re.compile(r"\d+(?:\.\d+)?")
-_SERVICE_NAME_RE = re.compile(
-    r"\b[a-z0-9]+(?:-[a-z0-9]+)*(?:-worker|-gateway|-service)\b"
-)
-_BACKTICK_RE = re.compile(r"`([^`]+)`")
-_COMMAND_WORD_RE = re.compile(
-    r"\b(?:restart_worker|[a-z][a-z0-9_]*(?:_worker|_pod|_deployment|_service)"
-    r"|kubectl|helm|systemctl|docker|aws|gcloud|az)\b"
-)
 
 _RECOVERY_LOG_MARKERS = (
     "recovered",
@@ -515,58 +526,6 @@ _ACTIVE_ANOMALY_MARKERS = (
 )
 
 
-def _extract_material_fingerprint(text: str) -> dict[str, tuple[str, ...]]:
-    """Extract material runbook elements: numbers, service names, and commands."""
-    lowered = (text or "").lower()
-    numbers = tuple(sorted(_NUMBER_RE.findall(lowered)))
-
-    services = set(_SERVICE_NAME_RE.findall(lowered))
-    for service in get_allowed_services():
-        if service in lowered:
-            services.add(service)
-
-    commands: set[str] = set()
-    for span in _BACKTICK_RE.findall(lowered):
-        normalized = " ".join(span.split())
-        if normalized:
-            commands.add(normalized)
-    for token in _COMMAND_WORD_RE.findall(lowered):
-        commands.add(token)
-
-    return {
-        "numbers": numbers,
-        "services": tuple(sorted(services)),
-        "commands": tuple(sorted(commands)),
-    }
-
-
-def _classify_chunk_drift(
-    old_content: str, new_content: str, change_type: str | None
-) -> tuple[bool, str]:
-    """Return (is_breaking, detail) for a changed runbook chunk."""
-    if (change_type or "").strip().lower() == "breaking":
-        return True, "runbook chunk is explicitly tagged change_type='breaking'"
-
-    old_fingerprint = _extract_material_fingerprint(old_content)
-    new_fingerprint = _extract_material_fingerprint(new_content)
-    changed = [
-        label
-        for key, label in (
-            ("numbers", "numeric thresholds"),
-            ("services", "service names"),
-            ("commands", "CLI/tool commands"),
-        )
-        if old_fingerprint[key] != new_fingerprint[key]
-    ]
-    if changed:
-        return True, "material runbook edit changed " + ", ".join(changed)
-
-    return (
-        False,
-        "minor typo/formatting edit with identical thresholds, services, and commands",
-    )
-
-
 async def _check_chunk_drift(
     state: TriageState, runbooks: RunbookRetriever
 ) -> tuple[bool, str | None, str | None]:
@@ -588,7 +547,7 @@ async def _check_chunk_drift(
     if current.content_hash == frozen_hash and current.version == frozen_version:
         return False, None, None
 
-    breaking, detail = _classify_chunk_drift(
+    breaking, detail = classify_chunk_drift(
         state.get("runbook_passage") or "",
         current.content or "",
         current.change_type,
@@ -702,16 +661,64 @@ async def execute_node(
     }
 
 
+async def gate_prepare_node(
+    state: TriageState, runbooks: RunbookRetriever
+) -> dict[str, Any]:
+    """Governance pre-processing for external agents: runbook grounding + staleness."""
+    target_service = state.get("target_service") or ""
+    agent_id = state.get("agent_id") or "external-agent"
+    proposed_action = state.get("proposed_action") or "restart_worker"
+    context = state.get("context") or ""
+
+    alert = (
+        f"[agent:{agent_id}] proposed {proposed_action} on {target_service}"
+        + (f": {context}" if context else "")
+    )
+    root_cause = (
+        f"External agent {agent_id} proposed '{proposed_action}' for "
+        f"'{target_service}'. Context: {context or 'none provided'}"
+    )
+    query = "\n".join(
+        part for part in (context, target_service, proposed_action) if part
+    )
+    runbook_match = await runbooks.retrieve(query)
+    runbook_is_stale, staleness_warning = _evaluate_runbook_staleness(
+        runbook_match, target_service
+    )
+
+    return {
+        "alert": alert,
+        "root_cause": root_cause,
+        "logs": context,
+        "cost_data": {
+            "agent_id": agent_id,
+            "proposed_action": proposed_action,
+            "context": context,
+        },
+        "runbook_id": runbook_match.runbook_id,
+        "chunk_id": runbook_match.chunk_id,
+        "runbook_passage": runbook_match.content,
+        "runbook_is_stale": runbook_is_stale,
+        "staleness_warning": staleness_warning,
+        "runbook_version": runbook_match.version,
+        "runbook_content_hash": runbook_match.content_hash,
+        "last_verified_at": runbook_match.last_verified_at,
+    }
+
+
 def build_graph(
     checkpointer: BaseCheckpointSaver[Any] | None = None,
     runbooks: RunbookRetriever | None = None,
     audit: Any | None = None,
 ):
-    """Build and compile the CloudGuard AI triage StateGraph."""
+    """Build and compile the CloudGuard AI triage/gate StateGraph."""
     retriever = runbooks or InMemoryRunbooks()
 
     async def _triage(state: TriageState) -> dict[str, Any]:
         return await triage_node(state, retriever)
+
+    async def _gate_prepare(state: TriageState) -> dict[str, Any]:
+        return await gate_prepare_node(state, retriever)
 
     async def _approval_gate(state: TriageState) -> dict[str, Any]:
         return await approval_gate_node(state, audit)
@@ -719,13 +726,22 @@ def build_graph(
     async def _execute(state: TriageState) -> dict[str, Any]:
         return await execute_node(state, retriever)
 
+    def _route_start(state: TriageState) -> str:
+        return "gate_prepare" if state.get("mode") == "gate" else "triage"
+
     builder = StateGraph(TriageState)
+    builder.add_node("gate_prepare", _gate_prepare)
     builder.add_node("triage", _triage)
     builder.add_node("proposal", proposal_node)
     builder.add_node("approval_gate", _approval_gate)
     builder.add_node("execute", _execute)
 
-    builder.add_edge(START, "triage")
+    builder.add_conditional_edges(
+        START,
+        _route_start,
+        {"gate_prepare": "gate_prepare", "triage": "triage"},
+    )
+    builder.add_edge("gate_prepare", "approval_gate")
     builder.add_edge("triage", "proposal")
     builder.add_edge("proposal", "approval_gate")
     builder.add_edge("approval_gate", "execute")

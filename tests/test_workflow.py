@@ -10,16 +10,23 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import hmac
+import json
+import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
+from urllib.parse import urlencode
 
 import pytest
 from fastapi.testclient import TestClient
 
 import app.agent as agent_module
 import app.main as main_module
+import app.mcp_server as mcp_server_module
+import app.slack as slack_module
 from app.runbooks import InMemoryRunbooks
 
 API_KEY = "test-cloudguard-key"
@@ -66,6 +73,9 @@ class FakeMCPTool:
         if self.name == "get_service_logs":
             return self._responses["logs"]
         if self.name == "restart_worker":
+            delay = float(self._responses.get("restart_delay", 0) or 0)
+            if delay:
+                await asyncio.sleep(delay)
             service = args.get("service_name", "")
             return f"Successfully restarted {service}: pod rescheduled."
         raise AssertionError(f"Unexpected MCP tool call: {self.name}")
@@ -74,7 +84,11 @@ class FakeMCPTool:
 @pytest.fixture
 def mcp_state() -> dict[str, Any]:
     """Mutable telemetry responses returned by the fake MCP tools."""
-    return {"cost_data": dict(MOCK_COST_DATA), "logs": MOCK_LOGS}
+    return {
+        "cost_data": dict(MOCK_COST_DATA),
+        "logs": MOCK_LOGS,
+        "restart_delay": 0,
+    }
 
 
 @pytest.fixture
@@ -106,6 +120,11 @@ def client(
     monkeypatch.setenv(
         "ALLOWED_SERVICES", "embedding-worker,billing-sync-worker,api-gateway"
     )
+    monkeypatch.setenv("SLACK_BOT_TOKEN", "")
+    monkeypatch.setenv("SLACK_APPROVAL_CHANNEL", "")
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", "")
+    monkeypatch.setenv("AWS_TELEMETRY_MODE", "mock")
+    monkeypatch.setenv("DRY_RUN", "true")
     with TestClient(main_module.app) as test_client:
         yield test_client
 
@@ -484,6 +503,453 @@ def test_restart_worker_tool_enforces_allowlist(
         restart_worker("rogue-service")
 
 
+def test_concurrent_approvals_execute_once_and_second_gets_409(
+    client: TestClient,
+    mcp_state: dict[str, Any],
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    data = _start_triage(client)
+    mcp_state["restart_delay"] = 0.1
+    payload = {"thread_id": data["thread_id"], "approved": True}
+
+    def call_approve():
+        return client.post(
+            "/triage/approve", headers=APPROVER_HEADERS, json=payload
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = [future.result() for future in [pool.submit(call_approve) for _ in range(2)]]
+
+    status_codes = sorted(response.status_code for response in responses)
+    assert status_codes == [200, 409], [
+        (response.status_code, response.text) for response in responses
+    ]
+
+    conflict = next(
+        response for response in responses if response.status_code == 409
+    )
+    assert conflict.json()["detail"] == "Approval already claimed or processed"
+
+    success = next(
+        response for response in responses if response.status_code == 200
+    )
+    assert success.json()["status"] == "completed"
+
+    restart_calls = [call for call in mcp_calls if call[0] == "restart_worker"]
+    assert len(restart_calls) == 1
+
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["decision"] == "approved"
+
+
+SLACK_SECRET = "test-slack-signing-secret"
+
+
+def _slack_payload(
+    thread_id: str,
+    *,
+    action_id: str = "approve_remediation",
+    user_id: str = "U12345",
+    username: str = "sahla",
+) -> dict[str, Any]:
+    return {
+        "type": "block_actions",
+        "user": {"id": user_id, "username": username},
+        "actions": [{"action_id": action_id, "value": thread_id}],
+        "response_url": "https://hooks.slack.test/commands/123",
+    }
+
+
+def _slack_form_body(payload: dict[str, Any]) -> str:
+    return urlencode({"payload": json.dumps(payload)})
+
+
+def _slack_signature(body: str, timestamp: int) -> str:
+    base = f"v0:{timestamp}:{body}".encode("utf-8")
+    return "v0=" + hmac.new(
+        SLACK_SECRET.encode("utf-8"), base, hashlib.sha256
+    ).hexdigest()
+
+
+def _slack_headers(body: str, timestamp: int, signature: str | None = None) -> dict[str, str]:
+    return {
+        "Content-Type": "application/x-www-form-urlencoded",
+        "X-Slack-Request-Timestamp": str(timestamp),
+        "X-Slack-Signature": signature or _slack_signature(body, timestamp),
+    }
+
+
+def test_slack_approval_notification_contains_block_kit_actions(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sent: list[dict[str, Any]] = []
+
+    async def fake_send(**kwargs: Any) -> dict[str, Any]:
+        sent.append(kwargs)
+        return {"ok": True, "ts": "1.1"}
+
+    monkeypatch.setattr(slack_module, "send_approval_request", fake_send)
+    data = _start_triage(client)
+
+    assert len(sent) == 1
+    payload = sent[0]
+    assert payload["thread_id"] == data["thread_id"]
+    assert payload["target_service"] == "embedding-worker"
+    assert payload["runbook_id"] == "RB-429-RETRY-LOOP"
+    assert payload["chunk_id"] == "RB-429-RETRY-LOOP::chunk-00"
+    assert payload["expires_at"] == data["expires_at"]
+
+    blocks = slack_module.build_approval_blocks(**payload)
+    actions_block = next(block for block in blocks if block["type"] == "actions")
+    elements = actions_block["elements"]
+    assert [element["action_id"] for element in elements] == [
+        "approve_remediation",
+        "reject_remediation",
+    ]
+    assert all(element["value"] == data["thread_id"] for element in elements)
+    serialized = json.dumps(blocks)
+    assert "Approve Remediation" in serialized
+    assert "Reject" in serialized
+    assert "RB-429-RETRY-LOOP" in serialized
+
+
+def test_slack_signature_rejects_invalid_and_old_timestamps(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", SLACK_SECRET)
+    data = _start_triage(client)
+    body = _slack_form_body(_slack_payload(data["thread_id"]))
+    now = int(time.time())
+
+    # Missing signature headers -> 401.
+    response = client.post(
+        "/slack/interactions",
+        content=body,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    assert response.status_code == 401
+
+    # Invalid signature -> 401.
+    response = client.post(
+        "/slack/interactions",
+        content=body,
+        headers=_slack_headers(body, now, signature="v0=deadbeef"),
+    )
+    assert response.status_code == 401
+
+    # Validly signed but older than 5 minutes -> 401.
+    old_timestamp = now - 600
+    response = client.post(
+        "/slack/interactions",
+        content=body,
+        headers=_slack_headers(body, old_timestamp),
+    )
+    assert response.status_code == 401
+
+    assert not [call for call in mcp_calls if call[0] == "restart_worker"]
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["decision"] == "pending"
+
+
+def test_slack_button_click_approves_executes_and_updates_message(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    monkeypatch.setenv("SLACK_SIGNING_SECRET", SLACK_SECRET)
+    updates: list[tuple[str | None, str, dict[str, Any]]] = []
+
+    async def fake_update(
+        response_url: str | None, outcome_text: str, **kwargs: Any
+    ) -> bool:
+        updates.append((response_url, outcome_text, kwargs))
+        return True
+
+    monkeypatch.setattr(slack_module, "update_slack_response", fake_update)
+    data = _start_triage(client)
+    payload = _slack_payload(
+        data["thread_id"],
+        action_id="approve_remediation",
+        user_id="U12345",
+        username="sahla",
+    )
+    body = _slack_form_body(payload)
+    timestamp = int(time.time())
+
+    response = client.post(
+        "/slack/interactions",
+        content=body,
+        headers=_slack_headers(body, timestamp),
+    )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    assert result["ok"] is True
+    assert result["outcome"] == "approved"
+    assert result["outcome_text"] == "Approved & Executed"
+    assert result["http_status"] == 200
+    assert result["approver_id"] == "slack:U12345:@sahla"
+
+    restart_calls = [call for call in mcp_calls if call[0] == "restart_worker"]
+    assert len(restart_calls) == 1
+
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["decision"] == "approved"
+    assert audit["approver_id"] == "slack:U12345:@sahla"
+    assert "Successfully restarted embedding-worker" in audit["execution_result"]
+
+    assert updates
+    assert updates[0][0] == payload["response_url"]
+    assert updates[0][1] == "Approved & Executed"
+    assert updates[0][2]["approver_id"] == "slack:U12345:@sahla"
+    assert updates[0][2]["thread_id"] == data["thread_id"]
+
+
+def test_gate_evaluate_allowed_service_grounds_runbook_and_pauses(
+    client: TestClient, mcp_calls: list[tuple[str, dict[str, Any]]]
+) -> None:
+    # Missing API key -> 401.
+    assert (
+        client.post(
+            "/gate/evaluate",
+            json={
+                "agent_id": "sre-bot",
+                "target_service": "embedding-worker",
+                "proposed_action": "restart_worker",
+                "context": "HTTP 429 retry loop",
+            },
+        ).status_code
+        == 401
+    )
+
+    response = client.post(
+        "/gate/evaluate",
+        headers=AUTH_HEADERS,
+        json={
+            "agent_id": "sre-bot",
+            "target_service": "embedding-worker",
+            "proposed_action": "restart_worker",
+            "context": "HTTP 429 retry loop and throttling on embedding-worker",
+        },
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["status"] == "awaiting_approval"
+    assert data["agent_id"] == "sre-bot"
+    assert data["target_service"] == "embedding-worker"
+    assert data["proposed_action"] == "restart_worker"
+    assert data["runbook_id"] == "RB-429-RETRY-LOOP"
+    assert data["chunk_id"] == "RB-429-RETRY-LOOP::chunk-00"
+    assert data["runbook_passage"]
+    assert data["runbook_is_stale"] is False
+    assert data["staleness_warning"] is None
+    assert data["expires_at"]
+
+    audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert audit["decision"] == "pending"
+    assert audit["target_service"] == "embedding-worker"
+    assert audit["proposed_action"] == "restart_worker"
+    assert audit["runbook_id"] == "RB-429-RETRY-LOOP"
+    assert audit["chunk_id"] == "RB-429-RETRY-LOOP::chunk-00"
+
+    assert not [call for call in mcp_calls if call[0] == "restart_worker"]
+
+    approve = client.post(
+        "/triage/approve",
+        headers=APPROVER_HEADERS,
+        json={"thread_id": data["thread_id"], "approved": True},
+    )
+    assert approve.status_code == 200, approve.text
+    assert approve.json()["status"] == "completed"
+
+    restart_calls = [call for call in mcp_calls if call[0] == "restart_worker"]
+    assert restart_calls == [
+        ("restart_worker", {"service_name": "embedding-worker"})
+    ]
+    final_audit = client.get(
+        f"/audit/{data['thread_id']}", headers=AUTH_HEADERS
+    ).json()[0]
+    assert final_audit["decision"] == "approved"
+    assert final_audit["approver_id"] == APPROVER_ID
+
+
+def test_gate_evaluate_blocks_unapproved_service(
+    client: TestClient, mcp_calls: list[tuple[str, dict[str, Any]]]
+) -> None:
+    response = client.post(
+        "/gate/evaluate",
+        headers=AUTH_HEADERS,
+        json={
+            "agent_id": "sre-bot",
+            "target_service": "rogue-service",
+            "proposed_action": "restart_worker",
+            "context": "please restart this",
+        },
+    )
+    assert response.status_code == 403
+    detail = response.json()["detail"]
+    assert "rogue-service" in detail
+    assert "ALLOWED_SERVICES" in detail
+    assert not [call for call in mcp_calls if call[0] == "restart_worker"]
+
+
+def test_gate_evaluate_flags_stale_runbook_grounding(client: TestClient) -> None:
+    response = client.post(
+        "/gate/evaluate",
+        headers=AUTH_HEADERS,
+        json={
+            "agent_id": "sre-bot",
+            "target_service": "embedding-worker",
+            "proposed_action": "restart_worker",
+            "context": "Worker pod OOMKilled out of memory exit code 137 crashloop memory leak",
+        },
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["runbook_id"] == "RB-OOM-CRASHLOOP"
+    assert data["runbook_is_stale"] is True
+    assert data["staleness_warning"]
+    assert "stale" in data["staleness_warning"].lower()
+
+
+class _FakeCostExplorer:
+    def get_cost_and_usage(self, **kwargs: Any) -> dict[str, Any]:
+        return {
+            "ResultsByTime": [
+                {
+                    "TimePeriod": {"Start": "2026-12-29"},
+                    "Groups": [
+                        {
+                            "Keys": ["Amazon Bedrock"],
+                            "Metrics": {"UnblendedCost": {"Amount": "45.0"}},
+                        },
+                        {
+                            "Keys": ["Amazon EC2"],
+                            "Metrics": {"UnblendedCost": {"Amount": "10.0"}},
+                        },
+                    ],
+                },
+                {
+                    "TimePeriod": {"Start": "2026-12-30"},
+                    "Groups": [
+                        {
+                            "Keys": ["Amazon Bedrock"],
+                            "Metrics": {"UnblendedCost": {"Amount": "310.0"}},
+                        },
+                        {
+                            "Keys": ["Amazon EC2"],
+                            "Metrics": {"UnblendedCost": {"Amount": "12.0"}},
+                        },
+                    ],
+                },
+            ]
+        }
+
+
+class _FakeCloudWatchLogs:
+    def __init__(self) -> None:
+        self.kwargs: dict[str, Any] | None = None
+
+    def filter_log_events(self, **kwargs: Any) -> dict[str, Any]:
+        self.kwargs = kwargs
+        return {
+            "events": [
+                {"message": "2026-12-31T09:00:00Z ERROR HTTP 429 retry loop"}
+            ]
+        }
+
+
+class _FakeSSM:
+    def __init__(self) -> None:
+        self.kwargs: dict[str, Any] | None = None
+
+    def send_command(self, **kwargs: Any) -> dict[str, Any]:
+        self.kwargs = kwargs
+        return {"Command": {"CommandId": "cmd-123"}}
+
+
+def test_aws_telemetry_defaults_to_mock(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AWS_TELEMETRY_MODE", "mock")
+    monkeypatch.setenv("DRY_RUN", "true")
+
+    cost = mcp_server_module.get_cost_spike()
+    assert cost["services"] == ["Bedrock", "EC2"]
+    assert cost["current_daily_cost_usd"] == 310.0
+
+    logs = mcp_server_module.get_service_logs("embedding-worker")
+    assert "429" in logs
+
+    result = mcp_server_module.restart_worker("embedding-worker")
+    assert "Successfully restarted embedding-worker" in result
+    assert "DRY_RUN=true" in result
+
+
+def test_aws_readonly_telemetry_and_dry_run_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_TELEMETRY_MODE", "aws_readonly")
+    monkeypatch.setenv("AWS_REGION", "us-east-1")
+    monkeypatch.setenv("DRY_RUN", "true")
+    monkeypatch.setenv("AWS_LOG_GROUP", "/aws/cloudguard/embedding-worker")
+    fake_ce = _FakeCostExplorer()
+    fake_logs = _FakeCloudWatchLogs()
+    fake_ssm = _FakeSSM()
+    clients = {"ce": fake_ce, "logs": fake_logs, "ssm": fake_ssm}
+    monkeypatch.setattr(
+        mcp_server_module, "_aws_client", lambda service_name: clients[service_name]
+    )
+
+    cost = mcp_server_module.get_cost_spike()
+    assert cost["source"] == "aws_cost_explorer"
+    assert cost["services"] == ["Amazon Bedrock"]
+    assert cost["normal_daily_cost_usd"] == 45.0
+    assert cost["current_daily_cost_usd"] == 310.0
+    assert cost["spike_multiplier"] == 6.89
+
+    logs = mcp_server_module.get_service_logs("embedding-worker")
+    assert "ERROR HTTP 429" in logs
+    assert fake_logs.kwargs is not None
+    assert fake_logs.kwargs["logGroupName"] == "/aws/cloudguard/embedding-worker"
+    assert fake_logs.kwargs["filterPattern"] == "?ERROR ?429"
+
+    # DRY_RUN=true keeps remediation simulated and never calls SSM.
+    result = mcp_server_module.restart_worker("embedding-worker")
+    assert "Successfully restarted embedding-worker" in result
+    assert "DRY_RUN=true" in result
+    assert fake_ssm.kwargs is None
+
+
+def test_aws_readonly_live_restart_requires_explicit_dry_run_false(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AWS_TELEMETRY_MODE", "aws_readonly")
+    monkeypatch.setenv("DRY_RUN", "false")
+    monkeypatch.setenv("AWS_RESTART_INSTANCE_IDS", "i-111,i-222")
+    fake_ssm = _FakeSSM()
+    monkeypatch.setattr(
+        mcp_server_module, "_aws_client", lambda service_name: fake_ssm
+    )
+
+    result = mcp_server_module.restart_worker("embedding-worker")
+    assert "Successfully restarted embedding-worker" in result
+    assert "SSM command cmd-123" in result
+    assert fake_ssm.kwargs is not None
+    assert fake_ssm.kwargs["InstanceIds"] == ["i-111", "i-222"]
+    assert (
+        fake_ssm.kwargs["Parameters"]["commands"][0]
+        == "systemctl restart embedding-worker"
+    )
+
+
 def test_eval_export_returns_only_completed_decisions(client: TestClient) -> None:
     approved = _start_triage(client)
     rejected = _start_triage(client)
@@ -529,3 +995,108 @@ def test_eval_export_returns_only_completed_decisions(client: TestClient) -> Non
     decisions = {record["thread_id"]: record["decision"] for record in records}
     assert decisions[approved["thread_id"]] == "approved"
     assert decisions[rejected["thread_id"]] == "rejected"
+
+
+def _markdown_runbook(
+    body: str,
+    *,
+    runbook_id: str = "RB-TEST-INGEST",
+    change_type: str = "minor",
+) -> str:
+    return (
+        "---\n"
+        f"runbook_id: {runbook_id}\n"
+        'title: "Test Ingested Runbook"\n'
+        "service_tag: embedding-worker\n"
+        "last_verified_at: 2026-12-20T00:00:00Z\n"
+        "max_age_days: 90\n"
+        f"change_type: {change_type}\n"
+        "---\n\n"
+        f"{body}\n"
+    )
+
+
+def test_runbook_ingest_detects_minor_and_breaking_updates(
+    client: TestClient,
+) -> None:
+    base_body = (
+        "Runbook RB-TEST-INGEST: When embedding-worker hits HTTP 429, call "
+        "`restart_worker` with base=2s, max=60s, and jitter=true. "
+        "Escalate to the billing-sync-worker owner if errors continue."
+    )
+    base_markdown = _markdown_runbook(base_body, change_type="minor")
+
+    # Protected endpoint.
+    assert (
+        client.post("/runbooks/ingest", json={"markdown": base_markdown}).status_code
+        == 401
+    )
+
+    # First ingest creates the chunk.
+    response = client.post(
+        "/runbooks/ingest",
+        headers=AUTH_HEADERS,
+        json={"markdown": base_markdown, "filename": "test.md"},
+    )
+    assert response.status_code == 200, response.text
+    data = response.json()
+    assert data["documents_processed"] == 1
+    assert data["chunks_processed"] >= 1
+    first = data["results"][0]
+    assert first["runbook_id"] == "RB-TEST-INGEST"
+    assert first["chunk_id"] == "RB-TEST-INGEST::chunk-00"
+    assert first["status"] == "created"
+    assert first["is_breaking"] is False
+    assert first["version"] == 1
+    assert first["content_hash"]
+
+    # Identical re-ingest is unchanged.
+    response = client.post(
+        "/runbooks/ingest",
+        headers=AUTH_HEADERS,
+        json={"markdown": base_markdown},
+    )
+    assert response.status_code == 200
+    assert response.json()["results"][0]["status"] == "unchanged"
+
+    # Minor typo/formatting edit with identical material elements.
+    minor_body = base_body.replace(
+        "When embedding-worker hits", "When the embedding-worker hits"
+    )
+    minor_markdown = _markdown_runbook(minor_body, change_type="minor")
+    response = client.post(
+        "/runbooks/ingest",
+        headers=AUTH_HEADERS,
+        json={"markdown": minor_markdown},
+    )
+    assert response.status_code == 200, response.text
+    minor_result = response.json()["results"][0]
+    assert minor_result["status"] == "minor_update"
+    assert minor_result["is_breaking"] is False
+    assert minor_result["version"] == 2
+
+    # Breaking threshold + command edit, even if frontmatter says minor.
+    breaking_body = minor_body.replace(
+        "base=2s, max=60s", "base=5s, max=60s"
+    ).replace("`restart_worker`", "`delete_worker`")
+    breaking_markdown = _markdown_runbook(breaking_body, change_type="minor")
+    response = client.post(
+        "/runbooks/ingest",
+        headers=AUTH_HEADERS,
+        json={"markdown": breaking_markdown},
+    )
+    assert response.status_code == 200, response.text
+    breaking_result = response.json()["results"][0]
+    assert breaking_result["status"] == "breaking_update"
+    assert breaking_result["is_breaking"] is True
+    assert breaking_result["version"] == 3
+    assert "numeric thresholds" in breaking_result["detail"]
+    assert "CLI/tool commands" in breaking_result["detail"]
+
+    # Persisted chunk reflects the latest version and content hash.
+    runtime = client.app.state.runtime
+    current = asyncio.run(runtime.runbooks.get_chunk("RB-TEST-INGEST::chunk-00"))
+    assert current is not None
+    assert current.version == 3
+    assert "base=5s" in current.content
+    assert current.content_hash == breaking_result["content_hash"]

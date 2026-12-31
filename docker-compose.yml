@@ -17,5 +17,27 @@ services:
       timeout: 5s
       retries: 10
 
+  app:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cloudguard-app
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://cloudguard:cloudguard@postgres:5432/cloudguard
+      CLOUDGUARD_API_KEY: ${CLOUDGUARD_API_KEY:-dev-cloudguard-key}
+      ALLOWED_SERVICES: ${ALLOWED_SERVICES:-embedding-worker,billing-sync-worker,api-gateway}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-anthropic}
+      LLM_MODEL: ${LLM_MODEL:-claude-sonnet-4-5}
+      API_HOST: 0.0.0.0
+      API_PORT: 8001
+    ports:
+      - "8001:8001"
+
 volumes:
   cloudguard_pgdata:
