@@ -1,0 +1,20 @@
+# Keep the Docker build context small and free of local-only files.
+# The Dockerfile only copies pyproject.toml, uv.lock, app/, scripts/, and
+# runbooks/, so everything else is excluded here. (.env is never copied.)
+.git
+.github
+.venv
+.neon
+.env
+.env.*
+node_modules
+neon.ts
+package.json
+package-lock.json
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+tests
+evals
+docker-compose.yml

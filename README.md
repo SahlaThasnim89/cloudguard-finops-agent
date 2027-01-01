@@ -1,3 +1,14 @@
+---
+title: CloudGuard AI
+emoji: 🛡️
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 8001
+pinned: false
+short_description: Approval and runbook-governance gateway for AI agents
+---
+
 # CloudGuard AI — Approval & Runbook-Governance Gateway for AI Agents
 
 CloudGuard AI is a safety-first AI agent governance and human-in-the-loop (HITL) approval gateway that sits between autonomous agents (LangGraph, Claude Code, CrewAI, MCP clients) and high-risk infrastructure actions.
@@ -406,4 +417,33 @@ prints. Add cases as one JSON object per line:
 (unit suite and harness, uploading the JSON scorecard), `docker-build`
 (`docker build -t cloudguard-ai:ci .` plus an import smoke test), and
 `postgres-integration` (the integration tests against a `pgvector/pgvector:pg16`
-service container).
+service container). A second workflow, `sync-to-hf-space.yml`, mirrors `main`
+to a Hugging Face Space once it is configured (see [Deploy](#deploy)).
+
+## Deploy
+
+**Hugging Face Space (free).** The header at the top of this README
+(`sdk: docker`, `app_port: 8001`) makes the repository build as a Docker Space:
+
+1. On Hugging Face, open **Settings → Access tokens** and create a fine-grained
+   token with write access to the Space.
+2. In the GitHub repository, open **Settings → Secrets and variables →
+   Actions** and add the secret `HF_TOKEN` (the token) and the variable
+   `HF_SPACE_REPO` (the Space's id, e.g. `your-username/cloudguard-ai`).
+3. Push to `main`. `sync-to-hf-space.yml` creates the Space and mirrors the
+   repository to it; Hugging Face then builds and deploys the image.
+4. In the Space, open **Settings → Variables and secrets** and set
+   `DATABASE_URL` (Neon), `CLOUDGUARD_AGENT_KEYS`, `CLOUDGUARD_APPROVER_KEYS`,
+   and `DRY_RUN=true`. Leave `CLOUDGUARD_API_KEY` unset: on a public URL the
+   documented dev key must be disabled, and it is, automatically, once scoped
+   keys exist.
+
+The image runs as UID 1000, as Spaces require, and bakes the embedding model
+into the image so a cold start does not download it. Free Spaces sleep after
+48 hours without traffic and wake in 10–30 seconds; Neon's free tier sleeps as
+well, so allow a few extra seconds on the first request after a quiet period.
+
+**Anywhere with Docker.** `docker build -t cloudguard-ai .` then
+`docker run -p 8001:8001 --env-file .env cloudguard-ai` runs the same image.
+On Google Cloud Run, deploy with `--port 8001` and at least 512 MiB of memory:
+the app measures about 330 MiB in use with the model loaded.

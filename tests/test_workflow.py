@@ -432,6 +432,14 @@ def test_api_key_and_approver_headers_are_enforced(client: TestClient) -> None:
     assert "X-Approver-Id" in response.json()["detail"]
 
 
+def test_root_redirects_visitors_to_the_api_docs(client: TestClient) -> None:
+    """A Space embed (and a browser visit to '/') lands on Swagger UI."""
+    response = client.get("/", follow_redirects=False)
+    assert response.status_code == 307
+    assert response.headers["location"] == "/docs"
+    assert client.get("/", follow_redirects=True).status_code == 200
+
+
 def test_unapproved_service_is_blocked_by_allowlist(
     client: TestClient,
     monkeypatch: pytest.MonkeyPatch,

@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from typing import Any, Literal
 
 from fastapi import Body, Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
@@ -462,6 +462,12 @@ def _slack_outcome(status_code: int, body: dict[str, Any]) -> tuple[str, str]:
 async def health() -> HealthResponse:
     """Return service liveness status."""
     return HealthResponse(status="ok")
+
+
+@app.get("/", include_in_schema=False)
+async def root() -> RedirectResponse:
+    """Send visitors to the interactive API docs (also what a Space embed shows)."""
+    return RedirectResponse("/docs")
 
 
 @app.post(
