@@ -466,7 +466,7 @@ async def health() -> HealthResponse:
 
 @app.get("/", include_in_schema=False)
 async def root() -> RedirectResponse:
-    """Send visitors to the interactive API docs (also what a Space embed shows)."""
+    """Send visitors to the interactive API docs."""
     return RedirectResponse("/docs")
 
 
