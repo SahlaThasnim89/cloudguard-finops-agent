@@ -21,9 +21,10 @@ Autonomous agents fail in production when tool calls run without deterministic g
 - **Runbook Knowledge Retrieval (pgvector RAG):** Chunks Markdown SOPs and incident runbooks, embeds them locally with fastembed (`BAAI/bge-small-en-v1.5`, 384 dims, zero API keys), and retrieves passages from PostgreSQL via pgvector cosine similarity. Falls back to deterministic keyword matching when `DATABASE_URL` is unset.
 - **Human-in-the-Loop Safety Gate (interrupt + Slack):** Pauses graph execution via LangGraph checkpointing before executing high-impact actions (like restarting services), requiring explicit operator approval via REST or Slack, with a 24-hour approval TTL and atomic single-claim execution.
 - **Postgres-Backed State & Immutable Audit Trail:** Persists LangGraph checkpoints with `AsyncPostgresSaver` so paused threads survive restarts, and maintains an immutable `approval_audit_logs` record (alert, cost data, logs snapshot, runbook passage, proposal, decision, approver, expiry, execution result).
-- **Security Controls:** Governance, triage, approval, and audit endpoints require an `X-API-Key` header (constant-time `hmac.compare_digest` against `CLOUDGUARD_API_KEY`). REST approvals require a non-empty `X-Approver-Id` header; Slack interactions are verified with `X-Slack-Signature` and use the verified Slack user identity as `approver_id`. Remediation targets are checked against `ALLOWED_SERVICES` in both `execute_node` and `restart_worker`, and untrusted telemetry is XML-delimited with prompt-injection guardrails.
+- **Role-Based Access Control (RBAC):** Credentials resolve to one of two roles. **Agent** keys (`CLOUDGUARD_AGENT_KEYS`) and signed JWT bearer tokens can call `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, and `/triage/eval-export` but get `403 Forbidden` on `/triage/approve`, so an AI agent can never self-approve its own actions. **Approver** keys (`CLOUDGUARD_APPROVER_KEYS`) approve/reject, and the recorded `approver_id` comes from the verified credential identity rather than an unverified header. Every credential is rate limited per key (sliding window, `429`). See [SECURITY.md](SECURITY.md) for the threat model.
+- **Security Controls:** Governance, triage, approval, and audit endpoints require a role-scoped `X-API-Key` or `Authorization: Bearer` JWT (constant-time `hmac.compare_digest` / cryptographic verification); the legacy shared `CLOUDGUARD_API_KEY` remains as a local-dev fallback. Slack interactions are verified with `X-Slack-Signature` and use the verified Slack user identity as `approver_id`. Remediation targets are checked against `ALLOWED_SERVICES` in both `execute_node` and `restart_worker`, and untrusted telemetry is XML-delimited with prompt-injection guardrails.
 - **Golden Eval Export:** `GET /triage/eval-export` and `scripts/export_evals.py` export completed **approved** and **rejected** decisions from `approval_audit_logs` to `evals/golden_triage.jsonl`, including input telemetry, matched `runbook_id` / `chunk_id`, proposed action, and human decision label.
-- **Automated Tests & CI:** `tests/test_workflow.py` covers governance, HITL pause/resume, approval/rejection, expiry, authentication, allowlist enforcement, Slack signatures, drift guards, AWS telemetry mode, runbook ingestion, and eval export; GitHub Actions runs `uv sync` and `uv run pytest` on every push and pull request.
+- **Automated Tests & CI:** `tests/test_workflow.py` covers governance, HITL pause/resume, approval/rejection, expiry, role-based access control (agent `403` on approve, verified approver identity, JWT bearer tokens, per-key rate limits), allowlist enforcement, Slack signatures, drift guards, AWS telemetry mode, runbook ingestion, and eval export; GitHub Actions runs `uv sync` and `uv run pytest` on every push and pull request.
 - **Async API:** Exposes endpoints via FastAPI for triggering triage runs, governing external agent actions (`POST /gate/evaluate`), approving/rejecting proposed fixes (`410 Gone` for expired approvals, Slack interactions), ingesting Markdown runbooks, exporting golden evals, and reading the audit record.
 
 ## MCP Telemetry & Remediation Handlers
@@ -41,11 +42,11 @@ explicitly simulated so the workflow can be developed without cloud credentials.
 
 ```mermaid
 flowchart LR
-    A["External AI Agents<br/>LangGraph · Claude Code<br/>CrewAI · MCP clients"] -->|"POST /gate/evaluate<br/>X-API-Key"| B["ALLOWED_SERVICES<br/>check"]
+    A["External AI Agents<br/>LangGraph · Claude Code<br/>CrewAI · MCP clients"] -->|"POST /gate/evaluate<br/>agent credential"| B["ALLOWED_SERVICES<br/>check"]
     B -->|blocked| B1["403 Forbidden"]
     B -->|allowed| C["Runbook Grounding<br/>pgvector / keyword + staleness"]
     C --> D["LangGraph interrupt()<br/>pending approval_audit_logs<br/>+ Slack Block Kit card"]
-    D --> E{"Human decision<br/>REST /triage/approve<br/>or signed Slack button"}
+    D --> E{"Human decision<br/>approver credential /triage/approve<br/>or signed Slack button"}
     E -->|reject| F["Rejected audit outcome"]
     E -->|approve| G["Atomic claim + 410 TTL<br/>+ chunk drift + live recovery guard"]
     G -->|breaking drift / recovered| H["409 aborted_drift<br/>update Slack message"]
@@ -57,7 +58,7 @@ flowchart LR
 
 - **Generic gateway:** any external agent submits
   `POST /gate/evaluate` with `{agent_id, target_service, proposed_action, context}`
-  (API-key protected). CloudGuard enforces `ALLOWED_SERVICES`, grounds the action
+  (agent-role credential required). CloudGuard enforces `ALLOWED_SERVICES`, grounds the action
   in the matched runbook chunk (with staleness metadata), pauses at `interrupt()`
   with an `approval_audit_logs` pending row + optional Slack approval card, and
   applies the same atomic claim/TTL/chunk-drift/live-recovery checks before
@@ -128,9 +129,10 @@ cp .env.example .env
 # Option C: leave DATABASE_URL= empty
 # Tables, the pgvector extension, runbook chunk embeddings, and the approval
 # audit log are created automatically on startup.
-# Security: CLOUDGUARD_API_KEY (default dev-cloudguard-key) and
-# ALLOWED_SERVICES (default embedding-worker,billing-sync-worker,api-gateway)
-# are also configured in .env.example.
+# Security: CLOUDGUARD_API_KEY (default dev-cloudguard-key, local dev only),
+# ALLOWED_SERVICES (default embedding-worker,billing-sync-worker,api-gateway),
+# scoped agent/approver keys (CLOUDGUARD_AGENT_KEYS / CLOUDGUARD_APPROVER_KEYS),
+# optional JWT settings, and per-key rate limits are configured in .env.example.
 # LLM API keys are optional (deterministic proposal fallback).
 ```
 
@@ -143,6 +145,10 @@ uv run uvicorn app.main:app --reload --port 8001
 ```
 
 ### 5. Trigger a Triage Workflow
+
+The quickstart below uses the legacy shared dev key, which keeps both roles so
+you can exercise the whole flow locally. For agent/approver separation see
+[Role-Based Access Control](#role-based-access-control-rbac).
 
 ```bash
 curl -X POST http://localhost:8001/triage \
@@ -184,6 +190,7 @@ curl http://localhost:8001/audit/<your-thread-id> \
 > **Swagger UI:** open `http://localhost:8001/docs`, click **Authorize**, and set
 > `X-API-Key` (`dev-cloudguard-key` from `.env.example`) and `X-Approver-Id`
 > (e.g. `you@company.com`) to test protected endpoints interactively.
+> `Authorization` (Bearer JWT) is optional when JWT verification is configured.
 > `/health` remains unauthenticated.
 
 
@@ -216,11 +223,62 @@ uv run python scripts/export_evals.py
 
 | Control | Behavior |
 | --- | --- |
-| `X-API-Key` | Required on `/triage`, `/triage/approve`, `/audit/{thread_id}`, and `/triage/eval-export`. Validated with `hmac.compare_digest` against `CLOUDGUARD_API_KEY`; missing/invalid returns `401 Unauthorized`. `/health` stays open. |
-| `X-Approver-Id` | Required non-empty header on `/triage/approve` (`400` if missing/blank). Persisted as `approver_id` in `approval_audit_logs`; identity in the JSON body is ignored. |
+| Scoped API keys | `CLOUDGUARD_AGENT_KEYS` / `CLOUDGUARD_APPROVER_KEYS` are JSON `{identity: secret}` mappings sent as `X-API-Key`. Compared with `hmac.compare_digest`; placeholder secrets, secrets under 16 bytes, and secrets listed in both mappings are disabled (fail closed). |
+| JWT bearer tokens | Optional `Authorization: Bearer <token>` verified with `CLOUDGUARD_JWT_SECRET` (HS*, ≥ 32 bytes) or `CLOUDGUARD_JWT_JWKS_URL` (RS/ES/PS/EdDSA). `exp` mandatory; `iss` / `aud` enforced when set; roles from `cloudguard_roles` → `roles` → `scope`. Missing/invalid credentials on any protected endpoint return `401 Unauthorized`. |
+| Role separation | `agent`: `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, `/triage/eval-export`. `approver`: `/triage/approve`, `/runbooks/ingest`. Anything else returns `403 Forbidden` — an agent credential can never approve, whatever headers it sends. |
+| Verified approver identity | With a scoped approver key or JWT, `approver_id` is the credential identity (`sub` for JWTs) persisted in `approval_audit_logs`; the JSON body is ignored, and a conflicting `X-Approver-Id` is rejected (`403`). |
+| `X-Approver-Id` | Only used with the legacy shared dev key, which carries no identity: required non-empty on `/triage/approve` (`400` if missing/blank). |
+| Legacy shared key | `CLOUDGUARD_API_KEY` holds both roles for local dev. Unset with no scoped keys → defaults to `dev-cloudguard-key`; unset once scoped keys exist → disabled. A startup warning is logged whenever it is active. |
+| Rate limiting | Per-credential sliding window (`RATE_LIMIT_REQUESTS` per `RATE_LIMIT_WINDOW_SECONDS`, default 60/minute) across all protected endpoints; `429 Too Many Requests` with `Retry-After`. `/health` stays open. |
 | `ALLOWED_SERVICES` | Comma-separated allowlist (default `embedding-worker,billing-sync-worker,api-gateway`) enforced in `execute_node` and again in MCP `restart_worker` before any remediation runs. |
 | Prompt injection | Alert, cost data, and logs are wrapped in `<untrusted_telemetry>...</untrusted_telemetry>` with delimiter escaping; the system prompt instructs the model to treat the block strictly as diagnostic data, never instructions or policy overrides. |
 | Slack webhook | `POST /slack/interactions` verifies `X-Slack-Signature` + `X-Slack-Request-Timestamp` against `SLACK_SIGNING_SECRET` (5-minute window), derives `approver_id` from the verified Slack user, and shares the same atomic claim, TTL, and drift guards as `/triage/approve`. |
+
+The full threat model — trust boundaries, known limitations, and how to report a
+vulnerability — is in [SECURITY.md](SECURITY.md).
+
+### Role-Based Access Control (RBAC)
+
+Give each AI agent its own key and keep approval with people:
+
+```bash
+# .env — generate real secrets with: openssl rand -hex 32
+CLOUDGUARD_AGENT_KEYS={"billing-agent":"<agent-secret>","sre-bot":"<agent-secret>"}
+CLOUDGUARD_APPROVER_KEYS={"oncall-sahla":"<approver-secret>"}
+# Leave unset in production so the shared dev key is disabled:
+CLOUDGUARD_API_KEY=
+```
+
+An agent key proposes the action and can read the audit trail, but approval is
+forbidden for it:
+
+```bash
+curl -X POST http://localhost:8001/gate/evaluate \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: <agent-secret>" \
+  -d '{"agent_id": "billing-agent", "target_service": "embedding-worker", "proposed_action": "restart_worker", "context": "HTTP 429 retry loop"}'
+
+curl -X POST http://localhost:8001/triage/approve \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: <agent-secret>" \
+  -d '{"thread_id": "<your-thread-id>", "approved": true}'
+# -> 403 {"detail": "Agent credentials cannot approve remediation ..."}
+```
+
+A human approver key completes the flow, and the audit log records
+`approver_id: oncall-sahla` from the credential itself:
+
+```bash
+curl -X POST http://localhost:8001/triage/approve \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: <approver-secret>" \
+  -d '{"thread_id": "<your-thread-id>", "approved": true}'
+```
+
+The same roles work with signed JWTs: set `CLOUDGUARD_JWT_SECRET` (or
+`CLOUDGUARD_JWT_JWKS_URL` for an identity provider) and send
+`Authorization: Bearer <token>` whose claims include
+`"roles": ["approver"]` and `"sub": "oncall-sahla"`.
 
 ## Slack Interactive Approvals (Optional)
 

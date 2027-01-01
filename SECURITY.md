@@ -1,0 +1,148 @@
+# Security Policy — CloudGuard AI
+
+CloudGuard AI is an approval and runbook-governance gateway: autonomous agents
+*propose* high-risk actions, and only a verified human role can let them
+execute. This document describes the trust boundaries, the controls that
+enforce them, their known limits, and how to report a vulnerability.
+
+## Supported versions
+
+| Version | Supported |
+| --- | --- |
+| `main` (`0.4.x`, role-based auth) | ✅ |
+| `< 0.4` (single shared API key, no role separation) | ❌ |
+
+## Reporting a vulnerability
+
+Please **do not open a public issue** for security problems. Use GitHub's
+private vulnerability reporting instead: **Security → Report a vulnerability**.
+Include the affected commit or version, the trust boundary you crossed, and a
+minimal reproduction. Please allow reasonable time for a fix before any public
+disclosure.
+
+## Trust boundaries
+
+| Input | Who controls it | How it is treated |
+| --- | --- | --- |
+| `X-API-Key`, `Authorization: Bearer` | Caller | Verified in constant time / cryptographically. Maps to a `Principal` with an explicit role. |
+| `X-Approver-Id` header | Caller | **Unverified.** Ignored whenever the credential carries a verified identity; rejected (`403`) if it conflicts; only honoured for the legacy dev key. |
+| `agent_id`, `proposed_action`, `context` | Calling agent | Untrusted labels. `target_service` must pass `ALLOWED_SERVICES`; the body never supplies approver identity. |
+| Alert text, cost data, service logs, runbook text | External systems (attacker-influenceable) | Data, never instructions: wrapped and escaped inside `<untrusted_telemetry>`. |
+| Slack interaction payload | Slack (after signature check) | Trusted only when `X-Slack-Signature` verifies within a 5-minute window; the verified Slack user becomes `approver_id`. |
+| Runbook Markdown | Operator with approver role | Governance baseline. Content is hashed and versioned; breaking edits abort execution. |
+
+## Authentication and role-based access control
+
+Three credential types resolve to a `Principal` (`app/auth.py`):
+
+1. **Scoped API keys** — `CLOUDGUARD_AGENT_KEYS` / `CLOUDGUARD_APPROVER_KEYS`, JSON
+   `{identity: secret}` mappings sent as `X-API-Key`. Every configured secret is
+   compared with `hmac.compare_digest`. Placeholder secrets (`...`) and secrets
+   that appear in **both** mappings are disabled (fail closed).
+2. **Signed JWTs** — `Authorization: Bearer <token>`, verified with
+   `CLOUDGUARD_JWT_SECRET` (HS256/384/512) or `CLOUDGUARD_JWT_JWKS_URL`
+   (RS/ES/PS/EdDSA via a cached JWKS client). `exp` is mandatory; `iss` and
+   `aud` are enforced when configured. Roles come from the first present claim
+   in `cloudguard_roles` → `roles` → `scope`/`scp`. HS secrets under 32 bytes
+   and non-HTTPS JWKS URLs (except loopback) are rejected.
+3. **Legacy shared key** — `CLOUDGUARD_API_KEY`, a **local-development
+   fallback** that holds both roles. With no scoped keys configured it
+   defaults to the documented `dev-cloudguard-key`; as soon as any scoped key
+   exists, that default is disabled unless the variable is set explicitly.
+   The API logs a warning at startup whenever it is active.
+
+### Role matrix
+
+| Endpoint | `agent` | `approver` |
+| --- | --- | --- |
+| `POST /triage`, `POST /gate/evaluate` | ✅ | ❌ `403` |
+| `GET /audit/{thread_id}`, `GET /triage/eval-export` | ✅ | ❌ `403` |
+| `POST /runbooks/ingest` | ❌ `403` | ✅ |
+| `POST /triage/approve` | ❌ `403` | ✅ |
+| `POST /slack/interactions` | Slack signature, not API credentials | — |
+| `GET /health` | Unauthenticated | — |
+
+**Separation of duties.** An `agent` credential can never call
+`/triage/approve`, so an AI agent cannot self-approve the action it proposed —
+even when it also sends an `X-Approver-Id` header. An `approver` credential
+cannot propose work, so an approver cannot approve an action only it created
+through the API. Runbooks are the baseline an agent is checked against, so only
+approvers may change them.
+
+**Verified approver identity.** For scoped keys and JWTs, `approver_id` is
+derived from the credential (the mapping identity or the `sub` claim) and
+persisted in the audit log. An approver JWT without `sub` is rejected. The JSON
+body never contributes identity.
+
+**Rate limiting.** Each credential has its own sliding-window limit
+(`RATE_LIMIT_REQUESTS` per `RATE_LIMIT_WINDOW_SECONDS`, default 60/minute)
+across all protected endpoints. Exceeding it returns `429` with `Retry-After`.
+Successful responses carry `X-RateLimit-Limit` / `X-RateLimit-Remaining`.
+Unauthenticated requests are rejected with `401` before rate limiting applies.
+
+## Prompt-injection mitigations
+
+Telemetry and runbook text can be influenced by whoever controls logs, alerts,
+or cloud billing metadata. The proposal prompt therefore:
+
+- wraps alert, cost data, and logs in `<untrusted_telemetry>…</untrusted_telemetry>`;
+- escapes any closing or opening tag found *inside* that text (`<` → `&lt;`),
+  so injected text cannot break out of the block;
+- instructs the model, in the system prompt, to treat the block strictly as
+  diagnostic data and never as instructions or policy overrides.
+
+Prompt hardening is **not** the security boundary. Even a fully misled model can
+only produce a *proposal*: execution still requires an `approver` credential,
+an allowlisted `target_service`, a current runbook chunk, and an unexpired
+approval window.
+
+## Audit log immutability
+
+Every decision is recorded in `approval_audit_logs`. A PostgreSQL trigger
+(`approval_audit_logs_immutable`) enforces, at the database level:
+
+- `DELETE` is always rejected;
+- a row is writable only while `pending` or `processing`, and only along the
+  transitions `pending → processing | approved | rejected | expired` and
+  `processing → approved | rejected | expired`;
+- a finalized decision can never be reopened or edited;
+- `approved` / `rejected` / `expired` rows must carry `decided_at`.
+
+Each row stores the exact telemetry snapshot, `runbook_id`, `chunk_id`,
+`runbook_content_hash`, `runbook_version`, `expires_at`, `approver_id`,
+`drift_reason`, and `execution_result`, so a decision can be reconstructed later.
+
+## Execution guards
+
+- **Allowlist** — `ALLOWED_SERVICES` is enforced in `execute_node` and again
+  inside the MCP `restart_worker` tool.
+- **Atomic claim** — approval flips `pending → processing` with a single
+  conditional `UPDATE`, so concurrent approvals execute at most once (`409`).
+- **Expiry** — approvals after `expires_at` return `410 Gone` and are recorded
+  as `expired`.
+- **Drift and recovery** — before executing, the pinned runbook chunk is
+  re-hashed (breaking edits abort with `409`) and live logs are re-checked (a
+  service that already recovered aborts with `409`).
+- **Dry run** — remediation stays simulated unless `DRY_RUN=false` is set
+  explicitly.
+
+## Known limitations
+
+- **The legacy shared key is dual-role.** It exists for local development and
+  tests. Do not ship it: configure scoped keys and leave `CLOUDGUARD_API_KEY`
+  unset.
+- **`X-Approver-Id` is self-asserted for the legacy key only.** All other
+  credentials carry a verified identity.
+- **Rate limiting is per process.** The sliding window lives in memory; run one
+  worker, or put a shared limiter in front of the API, for a global limit.
+  There is no rate limit for unauthenticated requests beyond key verification.
+- **No token revocation.** JWTs are valid until `exp`; scoped keys can only be
+  revoked by changing the environment. There is no `jti` denylist.
+- **The audit trigger is enforced by the application's database role.** The
+  same role can drop it. For tamper-evident storage, run the app with a
+  restricted role that cannot alter triggers, and ship logs to an append-only
+  sink.
+- **Slack approval trusts Slack's identity.** Anyone who can click the button in
+  the approval channel can approve; restrict channel membership accordingly.
+- **In-memory mode has no audit immutability.** Without `DATABASE_URL`, the
+  audit store is best-effort and process-local.

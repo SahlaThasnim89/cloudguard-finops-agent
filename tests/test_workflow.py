@@ -9,10 +9,12 @@ These tests exercise the FastAPI endpoints through TestClient with:
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -20,10 +22,12 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 from urllib.parse import urlencode
 
+import jwt as pyjwt
 import pytest
 from fastapi.testclient import TestClient
 
 import app.agent as agent_module
+import app.auth as auth_module
 import app.main as main_module
 import app.mcp_server as mcp_server_module
 import app.slack as slack_module
@@ -114,9 +118,22 @@ def client(
     monkeypatch: pytest.MonkeyPatch,
     mcp_calls: list[tuple[str, dict[str, Any]]],
 ) -> TestClient:
-    """TestClient backed by the deterministic in-memory runtime."""
+    """TestClient backed by the deterministic in-memory runtime.
+
+    Auth is pinned to the legacy shared dev key with a generous rate limit so
+    the suite never depends on the developer's .env or on test ordering.
+    """
     monkeypatch.setenv("DATABASE_URL", "")
     monkeypatch.setenv("CLOUDGUARD_API_KEY", API_KEY)
+    monkeypatch.setenv("CLOUDGUARD_AGENT_KEYS", "")
+    monkeypatch.setenv("CLOUDGUARD_APPROVER_KEYS", "")
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", "")
+    monkeypatch.setenv("CLOUDGUARD_JWT_JWKS_URL", "")
+    monkeypatch.setenv("CLOUDGUARD_JWT_ISSUER", "")
+    monkeypatch.setenv("CLOUDGUARD_JWT_AUDIENCE", "")
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS", "10000")
+    monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "60")
+    auth_module.rate_limiter.reset()
     monkeypatch.setenv(
         "ALLOWED_SERVICES", "embedding-worker,billing-sync-worker,api-gateway"
     )
@@ -1100,3 +1117,494 @@ def test_runbook_ingest_detects_minor_and_breaking_updates(
     assert current.version == 3
     assert "base=5s" in current.content
     assert current.content_hash == breaking_result["content_hash"]
+
+
+# ---------------------------------------------------------------------------
+# Role-based access control: scoped keys, JWT bearers, per-key rate limiting
+# ---------------------------------------------------------------------------
+
+AGENT_SECRET = "scoped-agent-secret-0001"
+APPROVER_SECRET = "scoped-approver-secret-0001"
+APPROVER_IDENTITY = "oncall-sahla"
+AGENT_HEADERS = {"X-API-Key": AGENT_SECRET}
+SCOPED_APPROVER_HEADERS = {"X-API-Key": APPROVER_SECRET}
+# At least 48 bytes so HS256/HS384 both meet RFC 7518 key-size minimums.
+JWT_SECRET = "test-jwt-hs-secret-0123456789-abcdefghijklmnopqrstuvwxyz"
+JWT_ISSUER = "https://idp.example.com"
+JWT_AUDIENCE = "cloudguard"
+
+GATE_PAYLOAD: dict[str, Any] = {
+    "agent_id": "sre-bot",
+    "target_service": "embedding-worker",
+    "proposed_action": "restart_worker",
+    "context": "HTTP 429 retry loop on embedding worker",
+}
+
+
+def _configure_scoped_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "CLOUDGUARD_AGENT_KEYS", json.dumps({"billing-agent": AGENT_SECRET})
+    )
+    monkeypatch.setenv(
+        "CLOUDGUARD_APPROVER_KEYS", json.dumps({APPROVER_IDENTITY: APPROVER_SECRET})
+    )
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _forge_hs256(payload: dict[str, Any], secret: bytes, *, kid: str) -> str:
+    """Craft an HS256 token by hand, the way an attacker's own tooling would."""
+    def b64(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    header = b64(json.dumps({"alg": "HS256", "typ": "JWT", "kid": kid}).encode())
+    body = b64(json.dumps(payload).encode())
+    signature = hmac.new(secret, f"{header}.{body}".encode(), hashlib.sha256).digest()
+    return f"{header}.{body}.{b64(signature)}"
+
+
+def _jwt_claims(sub: str | None, roles: list[str], **extra: Any) -> dict[str, Any]:
+    now = int(time.time())
+    claims: dict[str, Any] = {"iat": now, "exp": now + 600, "roles": roles, **extra}
+    if sub is not None:
+        claims["sub"] = sub
+    return claims
+
+
+def _restart_calls(mcp_calls: list[tuple[str, dict[str, Any]]]) -> list[Any]:
+    return [call for call in mcp_calls if call[0] == "restart_worker"]
+
+
+def test_agent_key_can_propose_but_never_approve(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    _configure_scoped_keys(monkeypatch)
+
+    # Agent role: may propose work and read audit data...
+    assert (
+        client.post(
+            "/triage", headers=AGENT_HEADERS, json={"alert": DEFAULT_ALERT}
+        ).status_code
+        == 200
+    )
+    gate = client.post("/gate/evaluate", headers=AGENT_HEADERS, json=GATE_PAYLOAD)
+    assert gate.status_code == 200, gate.text
+    thread_id = gate.json()["thread_id"]
+    assert client.get(f"/audit/{thread_id}", headers=AGENT_HEADERS).status_code == 200
+
+    # ...but can never approve its own proposal, even when claiming an identity.
+    denied = client.post(
+        "/triage/approve",
+        headers={**AGENT_HEADERS, "X-Approver-Id": "billing-agent"},
+        json={"thread_id": thread_id, "approved": True},
+    )
+    assert denied.status_code == 403
+    assert "self-approve" in denied.json()["detail"]
+    assert not _restart_calls(mcp_calls)
+    audit = client.get(f"/audit/{thread_id}", headers=AGENT_HEADERS).json()[0]
+    assert audit["decision"] == "pending"
+    assert audit["approver_id"] is None
+
+    # Approver role: succeeds, and approver_id comes from the credential itself.
+    approved = client.post(
+        "/triage/approve",
+        headers=SCOPED_APPROVER_HEADERS,
+        json={"thread_id": thread_id, "approved": True},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "completed"
+    assert _restart_calls(mcp_calls) == [
+        ("restart_worker", {"service_name": "embedding-worker"})
+    ]
+    audit = client.get(f"/audit/{thread_id}", headers=AGENT_HEADERS).json()[0]
+    assert audit["decision"] == "approved"
+    assert audit["approver_id"] == APPROVER_IDENTITY
+
+
+def test_roles_are_separated_in_both_directions(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_scoped_keys(monkeypatch)
+
+    # The approver credential cannot act as an agent.
+    assert (
+        client.post("/triage", headers=SCOPED_APPROVER_HEADERS, json={}).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/gate/evaluate", headers=SCOPED_APPROVER_HEADERS, json=GATE_PAYLOAD
+        ).status_code
+        == 403
+    )
+    assert client.get("/audit/x", headers=SCOPED_APPROVER_HEADERS).status_code == 403
+    assert (
+        client.get("/triage/eval-export", headers=SCOPED_APPROVER_HEADERS).status_code
+        == 403
+    )
+
+    # Runbooks are the governance baseline, so only approvers may change them.
+    assert (
+        client.post("/runbooks/ingest", headers=SCOPED_APPROVER_HEADERS).status_code
+        == 200
+    )
+    assert client.post("/runbooks/ingest", headers=AGENT_HEADERS).status_code == 403
+
+
+def test_scoped_approver_identity_is_taken_from_the_credential(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    _configure_scoped_keys(monkeypatch)
+
+    # A header that contradicts the verified identity is a spoofing attempt.
+    first = _start_triage(client)
+    spoof = client.post(
+        "/triage/approve",
+        headers={**SCOPED_APPROVER_HEADERS, "X-Approver-Id": "someone-else"},
+        json={"thread_id": first["thread_id"], "approved": True},
+    )
+    assert spoof.status_code == 403
+    assert "X-Approver-Id" in spoof.json()["detail"]
+    assert not _restart_calls(mcp_calls)
+
+    # Body identity is ignored; the credential identity is what gets persisted.
+    approved = client.post(
+        "/triage/approve",
+        headers=SCOPED_APPROVER_HEADERS,
+        json={
+            "thread_id": first["thread_id"],
+            "approved": True,
+            "approver_id": "spoofed-body-user",
+        },
+    )
+    assert approved.status_code == 200, approved.text
+    audit = client.get(f"/audit/{first['thread_id']}", headers=AUTH_HEADERS).json()[0]
+    assert audit["approver_id"] == APPROVER_IDENTITY
+
+    # A header that matches the verified identity is accepted.
+    second = _start_triage(client)
+    matched = client.post(
+        "/triage/approve",
+        headers={**SCOPED_APPROVER_HEADERS, "X-Approver-Id": APPROVER_IDENTITY},
+        json={"thread_id": second["thread_id"], "approved": False},
+    )
+    assert matched.status_code == 200, matched.text
+    audit = client.get(f"/audit/{second['thread_id']}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "rejected"
+    assert audit["approver_id"] == APPROVER_IDENTITY
+
+
+def test_legacy_dev_key_is_a_local_dev_fallback_only(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dev_headers = {"X-API-Key": "dev-cloudguard-key"}
+
+    # Nothing configured: the documented dev key keeps both roles and still
+    # requires X-Approver-Id because it carries no verified identity.
+    monkeypatch.setenv("CLOUDGUARD_API_KEY", "")
+    data = client.post("/triage", headers=dev_headers, json={}).json()
+    missing = client.post(
+        "/triage/approve", headers=dev_headers, json={"thread_id": "x", "approved": True}
+    )
+    assert missing.status_code == 400
+    approved = client.post(
+        "/triage/approve",
+        headers={**dev_headers, "X-Approver-Id": "you@company.com"},
+        json={"thread_id": data["thread_id"], "approved": True},
+    )
+    assert approved.status_code == 200, approved.text
+
+    # Scoped keys configured without an explicit shared key: the well-known
+    # default fails closed instead of staying a universal backdoor.
+    _configure_scoped_keys(monkeypatch)
+    assert client.post("/triage", headers=dev_headers, json={}).status_code == 401
+    assert (
+        client.post(
+            "/triage/approve",
+            headers={**dev_headers, "X-Approver-Id": "you@company.com"},
+            json={"thread_id": "x", "approved": True},
+        ).status_code
+        == 401
+    )
+
+    # An explicitly configured shared key keeps working (dual role).
+    monkeypatch.setenv("CLOUDGUARD_API_KEY", "dev-cloudguard-key")
+    assert client.post("/triage", headers=dev_headers, json={}).status_code == 200
+
+
+def test_placeholder_and_ambiguous_scoped_keys_fail_closed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLOUDGUARD_API_KEY", "")
+
+    # Placeholder secrets (e.g. a verbatim .env.example copy) never activate.
+    monkeypatch.setenv(
+        "CLOUDGUARD_AGENT_KEYS", json.dumps({"billing-agent": "replace-me-..."})
+    )
+    monkeypatch.setenv("CLOUDGUARD_APPROVER_KEYS", "not json")
+    assert (
+        client.post("/triage", headers={"X-API-Key": "replace-me-..."}, json={}).status_code
+        == 401
+    )
+    assert auth_module.auth_config_summary()["agent_keys"] == 0
+
+    # Secrets under the minimum length are ignored for the same reason.
+    monkeypatch.setenv("CLOUDGUARD_AGENT_KEYS", json.dumps({"billing-agent": "short"}))
+    assert (
+        client.post("/triage", headers={"X-API-Key": "short"}, json={}).status_code
+        == 401
+    )
+
+    # The same secret in both mappings is ambiguous, so it grants nothing.
+    monkeypatch.setenv("CLOUDGUARD_AGENT_KEYS", json.dumps({"a": "ambiguous-secret-0001"}))
+    monkeypatch.setenv(
+        "CLOUDGUARD_APPROVER_KEYS", json.dumps({"b": "ambiguous-secret-0001"})
+    )
+    assert (
+        client.post(
+            "/triage", headers={"X-API-Key": "ambiguous-secret-0001"}, json={}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/triage/approve",
+            headers={"X-API-Key": "ambiguous-secret-0001"},
+            json={"thread_id": "x", "approved": True},
+        ).status_code
+        == 401
+    )
+    assert auth_module.auth_config_summary() == {
+        "agent_keys": 0,
+        "approver_keys": 0,
+        "legacy_shared_key": False,
+        "jwt": "disabled",
+        "rate_limit": "10000/60s",
+    }
+
+
+def test_jwt_bearer_tokens_enforce_roles_expiry_issuer_and_audience(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("CLOUDGUARD_JWT_ISSUER", JWT_ISSUER)
+    monkeypatch.setenv("CLOUDGUARD_JWT_AUDIENCE", JWT_AUDIENCE)
+    scoped = {"iss": JWT_ISSUER, "aud": JWT_AUDIENCE}
+
+    agent_token = pyjwt.encode(
+        _jwt_claims("billing-agent", ["agent"], **scoped), JWT_SECRET, algorithm="HS256"
+    )
+    # Namespaced role names are accepted; sub becomes the approver identity.
+    approver_token = pyjwt.encode(
+        _jwt_claims(APPROVER_IDENTITY, ["cloudguard.approver"], **scoped),
+        JWT_SECRET,
+        algorithm="HS384",
+    )
+
+    assert (
+        client.post("/triage", headers=_bearer(agent_token), json={}).status_code == 200
+    )
+    gate = client.post("/gate/evaluate", headers=_bearer(agent_token), json=GATE_PAYLOAD)
+    assert gate.status_code == 200, gate.text
+    denied = client.post(
+        "/triage/approve",
+        headers=_bearer(agent_token),
+        json={"thread_id": gate.json()["thread_id"], "approved": True},
+    )
+    assert denied.status_code == 403
+    assert not _restart_calls(mcp_calls)
+
+    assert (
+        client.post("/triage", headers=_bearer(approver_token), json={}).status_code
+        == 403
+    )
+    approved = client.post(
+        "/triage/approve",
+        headers=_bearer(approver_token),
+        json={"thread_id": gate.json()["thread_id"], "approved": True},
+    )
+    assert approved.status_code == 200, approved.text
+    audit = client.get(
+        f"/audit/{gate.json()['thread_id']}", headers=_bearer(agent_token)
+    ).json()[0]
+    assert audit["approver_id"] == APPROVER_IDENTITY
+
+    rejected_tokens = {
+        "expired": pyjwt.encode(
+            _jwt_claims("x", ["agent"], exp=int(time.time()) - 60, **scoped),
+            JWT_SECRET,
+            algorithm="HS256",
+        ),
+        "no expiry": pyjwt.encode(
+            {"sub": "x", "roles": ["agent"], **scoped}, JWT_SECRET, algorithm="HS256"
+        ),
+        "wrong signature": pyjwt.encode(
+            _jwt_claims("x", ["agent"], **scoped),
+            "another-secret-that-is-long-enough-0123456789",
+            algorithm="HS256",
+        ),
+        "wrong issuer": pyjwt.encode(
+            _jwt_claims("x", ["agent"], iss="https://evil.example.com", aud=JWT_AUDIENCE),
+            JWT_SECRET,
+            algorithm="HS256",
+        ),
+        "missing audience": pyjwt.encode(
+            _jwt_claims("x", ["agent"], iss=JWT_ISSUER), JWT_SECRET, algorithm="HS256"
+        ),
+        "no cloudguard role": pyjwt.encode(
+            _jwt_claims("x", ["openid", "profile"], **scoped),
+            JWT_SECRET,
+            algorithm="HS256",
+        ),
+        "approver without subject": pyjwt.encode(
+            _jwt_claims(None, ["approver"], **scoped), JWT_SECRET, algorithm="HS256"
+        ),
+        "unsigned": pyjwt.encode(
+            _jwt_claims("x", ["agent"], **scoped), None, algorithm="none"
+        ),
+    }
+    for label, token in rejected_tokens.items():
+        response = client.post("/triage", headers=_bearer(token), json={})
+        assert response.status_code == 401, (label, response.text)
+
+    # With no JWT configuration at all, bearer tokens are not honoured.
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", "")
+    assert (
+        client.post("/triage", headers=_bearer(agent_token), json={}).status_code == 401
+    )
+
+    # An HS secret below the RFC 7518 256-bit minimum disables HS* tokens.
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", "too-short")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the short key is the point of this check
+        short_token = pyjwt.encode(
+            _jwt_claims("x", ["agent"], **scoped), "too-short", algorithm="HS256"
+        )
+    assert (
+        client.post("/triage", headers=_bearer(short_token), json={}).status_code == 401
+    )
+    assert auth_module.auth_config_summary()["jwt"] == "disabled"
+
+
+def test_jwt_jwks_path_accepts_rs256_and_blocks_algorithm_confusion(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    # Both verifiers configured: HS* via shared secret, RS* via JWKS.
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", JWT_SECRET)
+    jwks_url = "https://idp.example.com/.well-known/jwks.json"
+    monkeypatch.setenv("CLOUDGUARD_JWT_JWKS_URL", jwks_url)
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_jwk = json.loads(
+        pyjwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key())
+    )
+    jwks = {"keys": [{**public_jwk, "kid": "test-key-1", "alg": "RS256", "use": "sig"}]}
+
+    class _FakeJWKClient:
+        """Stand-in for PyJWKClient that serves the JWKS without a network call."""
+
+        def __init__(self, keys: dict[str, Any]) -> None:
+            self._key_set = pyjwt.PyJWKSet.from_dict(keys)
+
+        def get_signing_key_from_jwt(self, token: str) -> Any:
+            kid = pyjwt.get_unverified_header(token)["kid"]
+            return self._key_set[kid]
+
+    monkeypatch.setattr(auth_module, "_jwk_client", lambda url: _FakeJWKClient(jwks))
+
+    claims = _jwt_claims("billing-agent", ["agent"])
+    signed = pyjwt.encode(
+        claims, private_key, algorithm="RS256", headers={"kid": "test-key-1"}
+    )
+    assert client.post("/triage", headers=_bearer(signed), json={}).status_code == 200
+
+    # Algorithm confusion: HS256 tokens "signed" with the RSA public key (as a
+    # JWK, as the JWKS document, or as PEM) are checked against the configured
+    # HS secret and fail.
+    public_jwk_pem = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    exposed_public_keys = (
+        json.dumps(public_jwk).encode("utf-8"),
+        json.dumps(jwks).encode("utf-8"),
+        public_jwk_pem,
+    )
+    for exposed_public_key in exposed_public_keys:
+        confused = _forge_hs256(claims, exposed_public_key, kid="test-key-1")
+        assert (
+            client.post("/triage", headers=_bearer(confused), json={}).status_code
+            == 401
+        )
+
+    # A genuine HS256 token still verifies when both verifiers are configured.
+    hs_token = pyjwt.encode(claims, JWT_SECRET, algorithm="HS256")
+    assert client.post("/triage", headers=_bearer(hs_token), json={}).status_code == 200
+
+    # Plain-http JWKS URLs outside loopback are ignored: RS* tokens stop
+    # working while HS* tokens keep working.
+    monkeypatch.setenv(
+        "CLOUDGUARD_JWT_JWKS_URL", "http://idp.example.com/.well-known/jwks.json"
+    )
+    assert client.post("/triage", headers=_bearer(signed), json={}).status_code == 401
+    assert client.post("/triage", headers=_bearer(hs_token), json={}).status_code == 200
+    assert auth_module.auth_config_summary()["jwt"] == "hs*"
+
+
+def test_per_key_rate_limit_returns_429_with_retry_after(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS", "3")
+    monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "60")
+    clock = [1000.0]
+    monkeypatch.setattr(auth_module.rate_limiter, "clock", lambda: clock[0])
+
+    response = None
+    for _ in range(3):
+        response = client.post("/triage", headers=AUTH_HEADERS, json={})
+        assert response.status_code == 200, response.text
+        assert response.headers["X-RateLimit-Limit"] == "3"
+    assert response is not None and response.headers["X-RateLimit-Remaining"] == "0"
+
+    # The limit is per credential and spans every protected endpoint.
+    limited = client.get("/triage/eval-export", headers=AUTH_HEADERS)
+    assert limited.status_code == 429
+    assert limited.headers["Retry-After"] == "60"
+    assert limited.headers["X-RateLimit-Remaining"] == "0"
+    assert "'legacy'" in limited.json()["detail"]
+
+    # Bad credentials are rejected before rate limiting (401, never 429).
+    assert client.post("/triage", json={}).status_code == 401
+
+    _configure_scoped_keys(monkeypatch)
+    assert client.post("/triage", headers=AGENT_HEADERS, json={}).status_code == 200
+
+    # Sliding window: the limit resets once the oldest request ages out.
+    clock[0] += 61
+    assert client.post("/triage", headers=AUTH_HEADERS, json={}).status_code == 200
+
+    # RATE_LIMIT_REQUESTS=0 disables the limiter.
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS", "0")
+    for _ in range(5):
+        assert client.post("/triage", headers=AUTH_HEADERS, json={}).status_code == 200
+
+
+def test_openapi_declares_auth_schemes_and_forbidden_approval(client: TestClient) -> None:
+    schema = client.get("/openapi.json").json()
+
+    schemes = schema["components"]["securitySchemes"]
+    assert set(schemes) == {"CloudGuardApiKey", "CloudGuardBearer", "ApproverIdentity"}
+    assert schemes["CloudGuardBearer"]["scheme"] == "bearer"
+    assert "403" in schema["paths"]["/triage/approve"]["post"]["responses"]
+    assert "403" not in schema["paths"]["/triage"]["post"]["responses"]
