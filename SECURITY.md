@@ -30,6 +30,7 @@ disclosure.
 | Alert text, cost data, service logs, runbook text | External systems (attacker-influenceable) | Data, never instructions: wrapped and escaped inside `<untrusted_telemetry>`. Secrets, emails, and IPs are redacted before the alert or logs are persisted. |
 | Slack interaction payload | Slack (after signature check) | Trusted only when `X-Slack-Signature` verifies within a 5-minute window; the verified Slack user becomes `approver_id`. |
 | Runbook Markdown | Operator with approver role | Governance baseline. Content is hashed and versioned; breaking edits abort execution. |
+| Cloud credentials (AWS IAM roles, SSM permissions, production API keys) | CloudGuard operator | **Live only in CloudGuard's MCP execution layer.** The MCP server reads them from the CloudGuard host's environment (the default AWS credential chain); calling agents never hold them. |
 
 ## Authentication and role-based access control
 
@@ -170,6 +171,13 @@ text, so redaction is part of the tamper-evident record.
 
 ## Known limitations
 
+- **The gateway only governs actions executed through it.** Cloud and
+  infrastructure credentials (AWS IAM roles, SSM permissions, production API
+  keys) must reside exclusively behind CloudGuard's MCP execution layer, never
+  inside the calling AI agent. An agent that holds direct cloud credentials can
+  bypass `/gate/evaluate` entirely: the allowlist, runbook, and approval gates
+  never see that call. Give agents only their `agent` credential, and keep the
+  privileged credentials in CloudGuard's own environment.
 - **Lease recovery is at-least-once.** If a worker crashes *while* the mutating
   tool call is in flight, a reclaiming worker re-runs it; the tool cannot tell
   whether the first attempt took effect. Point remediation at idempotent
