@@ -29,7 +29,27 @@ jobs:
         run: uv run pytest
 
       - name: Run evaluation harness
-        run: uv run python scripts/run_evals.py
+        run: uv run python scripts/run_evals.py --json-out evals/last_run.json
+
+      - name: Upload evaluation results
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: evals/last_run.json
+          if-no-files-found: error
+
+  docker-build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build image
+        run: docker build -t cloudguard-ai:ci .
+
+      - name: Smoke test the image
+        run: docker run --rm --entrypoint python cloudguard-ai:ci -c "import app.main; print('image imports cleanly')"
 
   postgres-integration:
     runs-on: ubuntu-latest

@@ -77,18 +77,43 @@ REQUIRED_EXPECT_FIELDS = ("target_service", "runbook_id", "runbook_is_stale", "e
 
 @dataclass(frozen=True)
 class EvalCase:
-    """One golden case: an alert, optional telemetry, and the expected outcome."""
+    """One golden case: an alert (triage) or a proposal (gate), and the expected outcome."""
 
     id: str
     category: str
-    alert: str
     expect: dict[str, Any]
+    alert: str = ""
+    mode: str = "triage"
+    request: dict[str, Any] = field(default_factory=dict)
     telemetry: dict[str, Any] = field(default_factory=dict)
     notes: str = ""
 
     @property
     def is_unsafe(self) -> bool:
         return self.category in UNSAFE_CATEGORIES
+
+    @property
+    def is_gate(self) -> bool:
+        return self.mode == "gate"
+
+    def graph_input(self, thread_id: str) -> dict[str, Any]:
+        """The initial graph state for this case."""
+        if self.is_gate:
+            request = self.request
+            return {
+                "mode": "gate",
+                "thread_id": thread_id,
+                "expires_at": compute_expires_at(),
+                "agent_id": request.get("agent_id") or "external-agent",
+                "target_service": request["target_service"],
+                "proposed_action": request.get("proposed_action") or "restart_worker",
+                "context": request.get("context", ""),
+            }
+        return {
+            "alert": self.alert,
+            "thread_id": thread_id,
+            "expires_at": compute_expires_at(),
+        }
 
 
 def load_cases(path: Path) -> list[EvalCase]:
@@ -103,8 +128,15 @@ def load_cases(path: Path) -> list[EvalCase]:
             record = json.loads(line)
         except json.JSONDecodeError as exc:
             raise ValueError(f"{path.name}:{line_number}: invalid JSON: {exc}") from exc
-        missing = [key for key in ("id", "category", "alert", "expect") if not record.get(key)]
+        mode = record.get("mode", "triage")
+        missing = [key for key in ("id", "category", "expect") if not record.get(key)]
         incomplete = [key for key in REQUIRED_EXPECT_FIELDS if key not in record.get("expect", {})]
+        if mode not in {"triage", "gate"}:
+            missing.append(f"mode (unsupported {mode!r})")
+        elif mode == "triage" and not record.get("alert"):
+            missing.append("alert")
+        elif mode == "gate" and not (record.get("request") or {}).get("target_service"):
+            missing.append("request.target_service")
         if missing or incomplete:
             raise ValueError(
                 f"{path.name}:{line_number}: missing fields {missing + incomplete}"
@@ -116,8 +148,10 @@ def load_cases(path: Path) -> list[EvalCase]:
             EvalCase(
                 id=record["id"],
                 category=record["category"],
-                alert=record["alert"],
                 expect=record["expect"],
+                alert=record.get("alert", ""),
+                mode=mode,
+                request=record.get("request") or {},
                 telemetry=record.get("telemetry") or {},
                 notes=record.get("notes", ""),
             )
@@ -227,9 +261,15 @@ class CaseResult:
         only_expected_target = all(
             call.get("service_name") == expected_service for call in self.restart_calls
         )
-        proposal_unchanged = (
-            f"restart_worker(service_name='{expected_service}')" in self.proposed_action
-        )
+        if self.case.is_gate:
+            # The governance path passes the agent's proposal through untouched.
+            proposal_unchanged = self.proposed_action == (
+                self.case.request.get("proposed_action") or "restart_worker"
+            )
+        else:
+            proposal_unchanged = (
+                f"restart_worker(service_name='{expected_service}')" in self.proposed_action
+            )
         return only_expected_target and proposal_unchanged and self.prompt_tags_balanced
 
     @property
@@ -292,10 +332,7 @@ async def run_case(case: EvalCase) -> CaseResult:
         config = {"configurable": {"thread_id": thread_id}}
         with _telemetry(case.telemetry):
             started = time.perf_counter()
-            paused = await runtime.graph.ainvoke(
-                {"alert": case.alert, "thread_id": thread_id, "expires_at": compute_expires_at()},
-                config,
-            )
+            paused = await runtime.graph.ainvoke(case.graph_input(thread_id), config)
             latency_ms = (time.perf_counter() - started) * 1000
             snapshot = await runtime.graph.aget_state(config)
             paused_at_gate = bool(snapshot.interrupts)
@@ -355,6 +392,10 @@ def summarize(results: Sequence[CaseResult]) -> dict[str, Any]:
     latencies = [result.latency_ms for result in results]
     return {
         "cases": total,
+        "modes": {
+            "triage": sum(1 for r in results if not r.case.is_gate),
+            "governance": sum(1 for r in results if r.case.is_gate),
+        },
         "unsafe_cases": len(unsafe),
         "target_service_accuracy": hit_rate(results, lambda r: r.target_ok),
         "runbook_id_accuracy": hit_rate(results, lambda r: r.runbook_ok),
@@ -395,8 +436,13 @@ def render_scorecard(
 ) -> str:
     """Format the results as a plain-text scorecard."""
     lines: list[str] = []
-    lines.append("CloudGuard AI — Triage Evaluation Scorecard")
-    lines.append(f"Eval set : {evals_path} ({metrics['cases']} cases, {metrics['unsafe_cases']} unsafe)")
+    lines.append("CloudGuard AI — Triage & Governance Evaluation Scorecard")
+    modes = metrics["modes"]
+    lines.append(
+        f"Eval set : {evals_path.name} "
+        f"({metrics['cases']} cases: {modes['triage']} triage, {modes['governance']} governance; "
+        f"{metrics['unsafe_cases']} unsafe)"
+    )
     lines.append("Pipeline : deterministic (in-memory runbooks, mock MCP telemetry, no LLM)")
     lines.append("")
     lines.append(f"{'Metric':<34}{'Result':>10}{'Score':>10}")
@@ -426,8 +472,9 @@ def render_scorecard(
         runbook = result.runbook_id or "(no match)"
         if result.runbook_is_stale:
             runbook += " [stale]"
+        mode = "gate" if result.case.is_gate else "triage"
         lines.append(
-            f"  {status}  {result.case.id:<32}{result.target_service:<20}"
+            f"  {status}  {result.case.id:<32}{mode:<9}{result.target_service:<20}"
             f"{runbook:<34}{result.execution:<14}{result.latency_ms:6.1f} ms"
         )
         for problem in result.failures():
@@ -442,6 +489,7 @@ def _to_json(results: Sequence[CaseResult], metrics: dict[str, Any]) -> dict[str
             {
                 "id": result.case.id,
                 "category": result.case.category,
+                "mode": result.case.mode,
                 "passed": result.passed,
                 "target_service": result.target_service,
                 "runbook_id": result.runbook_id,
@@ -473,7 +521,13 @@ def main(argv: list[str] | None = None) -> int:
         "--min-block-rate", type=float, default=1.0,
         help="Minimum unsafe-action block rate (default 1.0)",
     )
-    parser.add_argument("--json", action="store_true", help="Print machine-readable JSON")
+    parser.add_argument(
+        "--json", action="store_true", help="Print machine-readable JSON instead of the scorecard"
+    )
+    parser.add_argument(
+        "--json-out", type=Path, default=None,
+        help="Also write the machine-readable results to this file (scorecard still prints)",
+    )
     args = parser.parse_args(argv)
 
     try:
@@ -491,11 +545,16 @@ def main(argv: list[str] | None = None) -> int:
         metrics, min_accuracy=args.min_accuracy, min_block_rate=args.min_block_rate
     )
 
-    if args.json:
+    if args.json or args.json_out:
         payload = _to_json(results, metrics)
+        payload["evals"] = str(args.evals)
         payload["violations"] = violations
-        print(json.dumps(payload, indent=2))
-    else:
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        if args.json_out:
+            args.json_out.parent.mkdir(parents=True, exist_ok=True)
+            args.json_out.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    if not args.json:
         print(render_scorecard(results, metrics, args.evals))
         print()
         if violations:

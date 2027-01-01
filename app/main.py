@@ -174,6 +174,30 @@ class AuditEntry(BaseModel):
     drift_reason: str | None = None
     created_at: str
     decided_at: str | None = None
+    prev_hash: str | None = None
+    row_hash: str | None = None
+    decision_hash: str | None = None
+
+
+class ChainBreak(BaseModel):
+    """The first divergence found while verifying the audit hash chain."""
+
+    id: int | None = None
+    thread_id: str | None = None
+    reason: str
+    expected_prev_hash: str | None = None
+
+
+class ChainVerification(BaseModel):
+    """Result of verifying the tamper-evident audit hash chain."""
+
+    valid: bool
+    rows: int
+    hashed_rows: int
+    legacy_unhashed_rows: int
+    verified_decisions: int
+    first_break: ChainBreak | None = None
+    errors: list[ChainBreak] = []
 
 
 class EvalExportRecord(BaseModel):
@@ -745,6 +769,20 @@ async def export_golden_evals(request: Request) -> list[EvalExportRecord]:
     runtime = _runtime(request)
     records = await runtime.audit.list_eval_records()
     return [EvalExportRecord(**record) for record in records]
+
+
+@app.get(
+    "/audit/verify-chain",
+    response_model=ChainVerification,
+    dependencies=[Depends(require_agent_role)],
+)
+async def verify_audit_chain(request: Request) -> ChainVerification:
+    """Verify the tamper-evident hash chain of the approval audit log.
+
+    Declared before ``/audit/{thread_id}`` so it is not captured as a thread id.
+    """
+    runtime = _runtime(request)
+    return ChainVerification(**await runtime.audit.verify_chain())
 
 
 @app.get(

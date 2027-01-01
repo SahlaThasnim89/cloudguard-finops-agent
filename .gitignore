@@ -12,3 +12,5 @@ package-lock.json
 
 # Generated golden eval export (may contain audit data)
 evals/golden_triage.jsonl
+# Generated evaluation scorecard (written by scripts/run_evals.py --json-out)
+evals/last_run.json

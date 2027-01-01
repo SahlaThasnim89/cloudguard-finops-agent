@@ -27,7 +27,7 @@ disclosure.
 | `X-API-Key`, `Authorization: Bearer` | Caller | Verified in constant time / cryptographically. Maps to a `Principal` with an explicit role. |
 | `X-Approver-Id` header | Caller | **Unverified.** Ignored whenever the credential carries a verified identity; rejected (`403`) if it conflicts; only honoured for the legacy dev key. |
 | `agent_id`, `proposed_action`, `context` | Calling agent | Untrusted labels. `target_service` must pass `ALLOWED_SERVICES`; the body never supplies approver identity. |
-| Alert text, cost data, service logs, runbook text | External systems (attacker-influenceable) | Data, never instructions: wrapped and escaped inside `<untrusted_telemetry>`. |
+| Alert text, cost data, service logs, runbook text | External systems (attacker-influenceable) | Data, never instructions: wrapped and escaped inside `<untrusted_telemetry>`. Secrets, emails, and IPs are redacted before the alert or logs are persisted. |
 | Slack interaction payload | Slack (after signature check) | Trusted only when `X-Slack-Signature` verifies within a 5-minute window; the verified Slack user becomes `approver_id`. |
 | Runbook Markdown | Operator with approver role | Governance baseline. Content is hashed and versioned; breaking edits abort execution. |
 
@@ -56,7 +56,7 @@ Three credential types resolve to a `Principal` (`app/auth.py`):
 | Endpoint | `agent` | `approver` |
 | --- | --- | --- |
 | `POST /triage`, `POST /gate/evaluate` | ✅ | ❌ `403` |
-| `GET /audit/{thread_id}`, `GET /triage/eval-export` | ✅ | ❌ `403` |
+| `GET /audit/{thread_id}`, `GET /audit/verify-chain`, `GET /triage/eval-export` | ✅ | ❌ `403` |
 | `POST /runbooks/ingest` | ❌ `403` | ✅ |
 | `POST /triage/approve` | ❌ `403` | ✅ |
 | `POST /slack/interactions` | Slack signature, not API credentials | — |
@@ -111,9 +111,43 @@ Every decision is recorded in `approval_audit_logs`. A PostgreSQL trigger
 - a finalized decision can never be reopened or edited;
 - `approved` / `rejected` / `expired` rows must carry `decided_at`.
 
-Each row stores the exact telemetry snapshot, `runbook_id`, `chunk_id`,
+Each row stores the telemetry snapshot, `runbook_id`, `chunk_id`,
 `runbook_content_hash`, `runbook_version`, `expires_at`, `approver_id`,
 `drift_reason`, and `execution_result`, so a decision can be reconstructed later.
+
+### Tamper-evident hash chain
+
+A trigger only binds whoever honors it, so the log is also hash-chained
+(`app/audit_chain.py`):
+
+- `row_hash = SHA-256(prev_hash ‖ canonical request columns)` — the alert,
+  redacted telemetry snapshot, proposal, runbook citation, and expiry.
+- `prev_hash` is the previous row's `row_hash` in insertion order (the first
+  row links to a genesis constant), so rows cannot be reordered or removed
+  without breaking the link.
+- `decision_hash = SHA-256(row_hash ‖ decision, approver_id, execution_result,
+  drift_reason, decided_at)` is written once, when the decision is finalized,
+  because the decision does not exist at insert time.
+- Inserts run inside a transaction holding an advisory lock, so concurrent
+  approvals extend a single chain instead of forking.
+- The trigger makes `row_hash` and `prev_hash` immutable and refuses to write
+  `decision_hash` outside of a finalizing update.
+
+`GET /audit/verify-chain` (agent role) recomputes every hash and reports
+`row_hash_mismatch`, `chain_link_mismatch`, `decision_hash_mismatch`, or
+`decision_hash_missing`, with the first break and `valid: false`. This detects
+edits and deletions made after disabling the trigger — the case the trigger
+alone cannot cover. Rows that predate the chain are counted under
+`legacy_unhashed_rows` rather than treated as breaks.
+
+### Redaction
+
+Telemetry is attacker-influenceable and often carries credentials or personal
+data. Before `alert`, `logs_snapshot` (which also holds gate `context`), or the
+Slack approval text are persisted, `redact_sensitive_data` replaces API keys,
+bearer tokens and JWTs, AWS access key IDs, `key=value`/JSON secrets, emails,
+and IP addresses with typed markers. Hashes are computed over the redacted
+text, so redaction is part of the tamper-evident record.
 
 ## Execution guards
 
@@ -152,9 +186,15 @@ Each row stores the exact telemetry snapshot, `runbook_id`, `chunk_id`,
 - **No token revocation.** JWTs are valid until `exp`; scoped keys can only be
   revoked by changing the environment. There is no `jti` denylist.
 - **The audit trigger is enforced by the application's database role.** The
-  same role can drop it. For tamper-evident storage, run the app with a
-  restricted role that cannot alter triggers, and ship logs to an append-only
-  sink.
+  same role can disable it. The hash chain detects the edits and deletions
+  such access allows, but it is not anchored outside the database: an attacker
+  who can rewrite every later row can rebuild a consistent chain. Publish the
+  chain head to an external, append-only sink to close that gap, and run the
+  app with a restricted role that cannot alter triggers.
+- **Redaction is pattern-based.** It catches the common credential and
+  personal-data formats listed above, not arbitrary secrets. Unusual formats
+  can still reach the audit log; treat redaction as a safety net, not a
+  substitute for keeping secrets out of telemetry.
 - **Slack approval trusts Slack's identity.** Anyone who can click the button in
   the approval channel can approve; restrict channel membership accordingly.
 - **In-memory mode has no audit immutability.** Without `DATABASE_URL`, the

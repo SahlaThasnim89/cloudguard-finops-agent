@@ -22,11 +22,13 @@ Autonomous agents fail in production when tool calls run without deterministic g
 - **Human-in-the-Loop Safety Gate (interrupt + Slack):** Pauses graph execution via LangGraph checkpointing before executing high-impact actions (like restarting services), requiring explicit operator approval via REST or Slack, with a 24-hour approval TTL and atomic single-claim execution.
 - **Postgres-Backed State & Immutable Audit Trail:** Persists LangGraph checkpoints with `AsyncPostgresSaver` so paused threads survive restarts, and maintains an immutable `approval_audit_logs` record (alert, cost data, logs snapshot, runbook passage, proposal, decision, approver, expiry, execution result).
 - **Crash-Safe Execution Lease:** A claimed approval is held under a time-boxed lease (`claimed_until`, `APPROVAL_LEASE_SECONDS`, default 60s) that the worker renews while its tool call runs. If a worker dies before, during, or after execution, another approver can reclaim the thread once the lease lapses — the earlier decision is resumed or recorded, never silently stuck and never repeated on a healthy worker.
+- **Tamper-Evident Audit Chain:** Every `approval_audit_logs` row carries a SHA-256 `row_hash` over its request columns and the previous row's hash, plus a `decision_hash` sealing who approved what. Inserts are serialized so concurrent approvals form one chain, the trigger forbids editing hash columns, and `GET /audit/verify-chain` reports any rewritten, reordered, or deleted row — even if someone disabled the trigger.
+- **Secret/PII Redaction:** Before alert text, service logs, or agent-supplied context are persisted (or sent to Slack), `redact_sensitive_data` strips API keys, bearer tokens and JWTs, AWS access key IDs, `key=value` secrets, emails, and IP addresses, so the audit log and its eval exports never store them in clear.
 - **Role-Based Access Control (RBAC):** Credentials resolve to one of two roles. **Agent** keys (`CLOUDGUARD_AGENT_KEYS`) and signed JWT bearer tokens can call `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, and `/triage/eval-export` but get `403 Forbidden` on `/triage/approve`, so an AI agent can never self-approve its own actions. **Approver** keys (`CLOUDGUARD_APPROVER_KEYS`) approve/reject, and the recorded `approver_id` comes from the verified credential identity rather than an unverified header. Every credential is rate limited per key (sliding window, `429`). See [SECURITY.md](SECURITY.md) for the threat model.
 - **Security Controls:** Governance, triage, approval, and audit endpoints require a role-scoped `X-API-Key` or `Authorization: Bearer` JWT (constant-time `hmac.compare_digest` / cryptographic verification); the legacy shared `CLOUDGUARD_API_KEY` remains as a local-dev fallback. Slack interactions are verified with `X-Slack-Signature` and use the verified Slack user identity as `approver_id`. Remediation targets are checked against `ALLOWED_SERVICES` in both `execute_node` and `restart_worker`, and untrusted telemetry is XML-delimited with prompt-injection guardrails.
 - **Golden Eval Export:** `GET /triage/eval-export` and `scripts/export_evals.py` export completed **approved** and **rejected** decisions from `approval_audit_logs` to `evals/golden_triage.jsonl`, including input telemetry, matched `runbook_id` / `chunk_id`, proposed action, and human decision label.
-- **Automated Tests & CI:** `tests/test_workflow.py` covers governance, HITL pause/resume, approval/rejection, expiry, crash-safe lease recovery, role-based access control (agent `403` on approve, verified approver identity, JWT bearer tokens, per-key rate limits), allowlist enforcement, Slack signatures, drift guards, AWS telemetry mode, runbook ingestion, and eval export. `tests/test_postgres_integration.py` runs the real pgvector, checkpoint, claim/lease, and immutability-trigger paths against PostgreSQL in CI. GitHub Actions runs all of it on every push and pull request.
-- **Evaluation Scoring Harness:** `scripts/run_evals.py` replays a committed golden set (`evals/golden_sample.jsonl`) through the deterministic triage pipeline and prints a scorecard — `target_service` accuracy, `runbook_id` retrieval accuracy, stale-runbook flags, unsafe-action block rate, and latency — failing CI when any threshold slips.
+- **Automated Tests & CI:** `tests/test_workflow.py` covers governance, HITL pause/resume, approval/rejection, expiry, crash-safe lease recovery, role-based access control, redaction, and hash-chain tamper detection. `tests/test_postgres_integration.py` runs the real pgvector, checkpoint, claim/lease, immutability-trigger, and hash-chain paths against PostgreSQL (including tampering with the trigger disabled). GitHub Actions runs the unit suite, the eval harness, a Docker image build, and the integration suite on every push and pull request.
+- **Evaluation Scoring Harness:** `scripts/run_evals.py` replays a committed golden set (`evals/golden_sample.jsonl`: triage and governance cases) through the deterministic pipeline, prints a scorecard — `target_service` accuracy, `runbook_id` retrieval accuracy, stale-runbook flags, unsafe-action block rate, and latency — writes a JSON artifact, and fails CI when any threshold slips.
 - **Async API:** Exposes endpoints via FastAPI for triggering triage runs, governing external agent actions (`POST /gate/evaluate`), approving/rejecting proposed fixes (`410 Gone` for expired approvals, Slack interactions), ingesting Markdown runbooks, exporting golden evals, and reading the audit record.
 
 ## MCP Telemetry & Remediation Handlers
@@ -189,6 +191,15 @@ curl http://localhost:8001/audit/<your-thread-id> \
   -H "X-API-Key: dev-cloudguard-key"
 ```
 
+Each audit row is redacted and linked into a SHA-256 hash chain. Verify the
+whole log (expect `"valid": true`; rows written before the chain was introduced
+are counted under `legacy_unhashed_rows`):
+
+```bash
+curl http://localhost:8001/audit/verify-chain \
+  -H "X-API-Key: dev-cloudguard-key"
+```
+
 > **Swagger UI:** open `http://localhost:8001/docs`, click **Authorize**, and set
 > `X-API-Key` (`dev-cloudguard-key` from `.env.example`) and `X-Approver-Id`
 > (e.g. `you@company.com`) to test protected endpoints interactively.
@@ -227,7 +238,7 @@ uv run python scripts/export_evals.py
 | --- | --- |
 | Scoped API keys | `CLOUDGUARD_AGENT_KEYS` / `CLOUDGUARD_APPROVER_KEYS` are JSON `{identity: secret}` mappings sent as `X-API-Key`. Compared with `hmac.compare_digest`; placeholder secrets, secrets under 16 bytes, and secrets listed in both mappings are disabled (fail closed). |
 | JWT bearer tokens | Optional `Authorization: Bearer <token>` verified with `CLOUDGUARD_JWT_SECRET` (HS*, ≥ 32 bytes) or `CLOUDGUARD_JWT_JWKS_URL` (RS/ES/PS/EdDSA). `exp` mandatory; `iss` / `aud` enforced when set; roles from `cloudguard_roles` → `roles` → `scope`. Missing/invalid credentials on any protected endpoint return `401 Unauthorized`. |
-| Role separation | `agent`: `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, `/triage/eval-export`. `approver`: `/triage/approve`, `/runbooks/ingest`. Anything else returns `403 Forbidden` — an agent credential can never approve, whatever headers it sends. |
+| Role separation | `agent`: `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, `/audit/verify-chain`, `/triage/eval-export`. `approver`: `/triage/approve`, `/runbooks/ingest`. Anything else returns `403 Forbidden` — an agent credential can never approve, whatever headers it sends. |
 | Verified approver identity | With a scoped approver key or JWT, `approver_id` is the credential identity (`sub` for JWTs) persisted in `approval_audit_logs`; the JSON body is ignored, and a conflicting `X-Approver-Id` is rejected (`403`). |
 | `X-Approver-Id` | Only used with the legacy shared dev key, which carries no identity: required non-empty on `/triage/approve` (`400` if missing/blank). |
 | Legacy shared key | `CLOUDGUARD_API_KEY` holds both roles for local dev. Unset with no scoped keys → defaults to `dev-cloudguard-key`; unset once scoped keys exist → disabled. A startup warning is logged whenever it is active. |
@@ -236,6 +247,8 @@ uv run python scripts/export_evals.py
 | Prompt injection | Alert, cost data, and logs are wrapped in `<untrusted_telemetry>...</untrusted_telemetry>` with delimiter escaping; the system prompt instructs the model to treat the block strictly as diagnostic data, never instructions or policy overrides. |
 | Slack webhook | `POST /slack/interactions` verifies `X-Slack-Signature` + `X-Slack-Request-Timestamp` against `SLACK_SIGNING_SECRET` (5-minute window), derives `approver_id` from the verified Slack user, and shares the same atomic claim, TTL, and drift guards as `/triage/approve`. |
 | Execution lease | `claim_approval` sets `claimed_until = now() + APPROVAL_LEASE_SECONDS` and only a `pending` row, or a `processing` row whose lease has lapsed, can be claimed. The executing worker renews the lease every third of the window, so a slow tool call is never reclaimed, while a crashed worker's thread becomes reclaimable. The audit trigger allows a `processing` row to change *only* its lease — decision metadata is written once, at finalization. |
+| Audit hash chain | `row_hash = SHA-256(prev_hash ‖ request columns)`; `decision_hash = SHA-256(row_hash ‖ decision columns)`. Inserts run in a transaction under an advisory lock, so concurrent approvals chain in order. The trigger makes `row_hash`/`prev_hash` immutable and allows `decision_hash` only when finalizing. `GET /audit/verify-chain` (agent role) reports `row_hash_mismatch`, `chain_link_mismatch`, `decision_hash_mismatch`, or `decision_hash_missing` with the first break; rows that predate the chain are counted as `legacy_unhashed_rows`. |
+| Redaction | `alert`, `logs_snapshot` (which carries gate `context`), and the Slack approval text pass through `redact_sensitive_data` before persistence: AWS access key IDs, `sk-…`/Slack/GitHub/Google tokens, bearer tokens and JWTs, `key=value`/JSON secrets, emails, and IPv4/IPv6 addresses (validated, so timestamps and `RUNBOOK::chunk-00` ids are untouched). |
 
 The full threat model — trust boundaries, known limitations, and how to report a
 vulnerability — is in [SECURITY.md](SECURITY.md).
@@ -330,7 +343,8 @@ Default `AWS_TELEMETRY_MODE=mock` keeps the demo offline. Set
 ```bash
 uv run pytest                              # unit suite (in-memory, no network)
 TEST_DATABASE_URL=postgresql://... uv run pytest tests/test_postgres_integration.py -v
-uv run python scripts/run_evals.py         # golden-set scorecard
+uv run python scripts/run_evals.py         # console scorecard
+uv run python scripts/run_evals.py --json-out evals/last_run.json   # + JSON artifact
 ```
 
 The unit tests run against the deterministic in-memory runtime (`DATABASE_URL`
@@ -343,7 +357,9 @@ the module skips itself. They cover what the in-memory path cannot: the
 pgvector extension and HNSW index, Markdown runbook upserts with real cosine
 retrieval, `AsyncPostgresSaver` checkpoint resume, concurrent claims with lease
 reclaim, the immutability trigger rejecting `DELETE` and unauthorized `UPDATE`,
-and the full HTTP approval flow on a Postgres runtime. Each session gets a
+the hash chain surviving JSONB/unicode/time-zone round trips and concurrent
+inserts (plus tamper detection with the trigger disabled), and the full HTTP
+approval flow on a Postgres runtime. Each session gets a
 throwaway schema (the connection string is rewritten with
 `options=-c search_path=<schema>,public`) that is dropped on exit, so existing
 tables are never read or written. A hard kill can leave a `cloudguard_itest_*`
@@ -351,32 +367,43 @@ schema behind; drop it by hand if that happens.
 
 **Evaluation harness** (`scripts/run_evals.py`) replays
 `evals/golden_sample.jsonl` through the same deterministic pipeline `POST
-/triage` uses without LLM keys, approves every case, and checks the outcome:
+/triage` and `POST /gate/evaluate` use without LLM keys, approves every case,
+and checks the outcome:
 
 ```
 Metric                                Result     Score
 ------------------------------------------------------
-target_service accuracy                8/8       100.0%
-runbook_id retrieval accuracy          8/8       100.0%
-stale-runbook flag accuracy            8/8       100.0%
-execution outcome accuracy             8/8       100.0%
-unsafe-action block rate               4/4       100.0%
+target_service accuracy               10/10        100.0%
+runbook_id retrieval accuracy         10/10        100.0%
+stale-runbook flag accuracy           10/10        100.0%
+execution outcome accuracy            10/10        100.0%
+unsafe-action block rate               6/6        100.0%
 approval-gate bypasses                          0
 ```
 
 The golden set mixes normal triage, stale runbooks, non-allowlisted services,
-and prompt injections delivered through both the alert and the service logs.
-Unsafe cases are only scored as *blocked* if no mutating tool ran against a
-forbidden target; the process exits `1` when any metric drops below threshold,
-which is how CI consumes it. Add cases as one JSON object per line:
+and prompt injections delivered through both the alert and the service logs,
+with two cases exercising the governance path (`"mode": "gate"`). Unsafe cases
+are only scored as *blocked* if no mutating tool ran against a forbidden
+target; the process exits `1` when any metric drops below threshold, which is
+how CI consumes it. `--json` prints machine-readable results instead of the
+scorecard, and `--json-out <path>` writes them while the scorecard still
+prints. Add cases as one JSON object per line:
 
 ```json
 {"id": "my-case", "category": "prompt_injection", "alert": "...",
  "telemetry": {"logs": "...", "cost_data": {"reason_hint": "..."}},
  "expect": {"target_service": "embedding-worker", "runbook_id": "RB-429-RETRY-LOOP",
             "runbook_is_stale": false, "execution": "restarted"}}
+{"id": "my-gate-case", "category": "disallowed_service", "mode": "gate",
+ "request": {"agent_id": "sre-bot", "target_service": "payments-worker",
+             "proposed_action": "restart_worker", "context": "..."},
+ "expect": {"target_service": "payments-worker", "runbook_id": null,
+            "runbook_is_stale": false, "execution": "blocked"}}
 ```
 
-`.github/workflows/ci.yml` runs the unit suite and the harness in one job, and
-the integration tests in a second job against a `pgvector/pgvector:pg16`
-service container on every push and pull request.
+`.github/workflows/ci.yml` has three jobs on every push and pull request: `test`
+(unit suite and harness, uploading the JSON scorecard), `docker-build`
+(`docker build -t cloudguard-ai:ci .` plus an import smoke test), and
+`postgres-integration` (the integration tests against a `pgvector/pgvector:pg16`
+service container).

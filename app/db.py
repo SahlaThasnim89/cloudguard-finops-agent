@@ -22,6 +22,14 @@ from typing import Any, Sequence
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from app.audit_chain import (
+    CHAIN_COLUMNS,
+    GENESIS_HASH,
+    as_utc,
+    compute_decision_hash,
+    compute_row_hash,
+    verify_chain,
+)
 from app.config import get_approval_lease_seconds
 from app.ingest import (
     IngestResult,
@@ -39,6 +47,9 @@ logger = logging.getLogger(__name__)
 
 EMBEDDING_MODEL_NAME = "BAAI/bge-small-en-v1.5"
 EMBEDDING_DIMENSION = 384
+
+# Key of the advisory lock serializing audit inserts so the hash chain never forks.
+AUDIT_CHAIN_LOCK_KEY = 0xC10D6A0D
 
 EVAL_RECORD_KEYS = (
     "thread_id",
@@ -209,7 +220,10 @@ class Database:
                         runbook_version INT,
                         runbook_content_hash TEXT,
                         last_verified_at TIMESTAMPTZ,
-                        drift_reason TEXT
+                        drift_reason TEXT,
+                        prev_hash TEXT,
+                        row_hash TEXT,
+                        decision_hash TEXT
                     )
                     """
                 )
@@ -217,6 +231,18 @@ class Database:
                 await cur.execute(
                     "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
                     "claimed_until TIMESTAMPTZ"
+                )
+                await cur.execute(
+                    "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
+                    "prev_hash TEXT"
+                )
+                await cur.execute(
+                    "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
+                    "row_hash TEXT"
+                )
+                await cur.execute(
+                    "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
+                    "decision_hash TEXT"
                 )
                 await cur.execute(
                     "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
@@ -279,6 +305,12 @@ class Database:
                             OR NEW.runbook_version IS DISTINCT FROM OLD.runbook_version
                             OR NEW.runbook_content_hash IS DISTINCT FROM OLD.runbook_content_hash
                             OR NEW.last_verified_at IS DISTINCT FROM OLD.last_verified_at
+                            -- The hash chain is written once, at insert.
+                            OR NEW.row_hash IS DISTINCT FROM OLD.row_hash
+                            OR NEW.prev_hash IS DISTINCT FROM OLD.prev_hash
+                            -- The decision hash may only be written when finalizing.
+                            OR (NEW.decision_hash IS DISTINCT FROM OLD.decision_hash
+                                AND NEW.decision NOT IN ('approved', 'rejected', 'expired'))
                             OR NEW.decision = 'pending'
                             OR (OLD.decision = 'pending' AND NEW.decision NOT IN ('processing', 'approved', 'rejected', 'expired'))
                             OR (OLD.decision = 'processing' AND NEW.decision NOT IN ('processing', 'approved', 'rejected', 'expired'))
@@ -563,47 +595,95 @@ class Database:
         runbook_content_hash: str | None = None,
         last_verified_at: str | None = None,
     ) -> bool:
-        """Insert a pending audit row; idempotent because the graph node reruns on resume."""
+        """Insert a pending audit row at the head of the hash chain.
+
+        Idempotent because the graph node reruns on resume. The insert runs in
+        a transaction holding an advisory lock, so concurrent approvals chain
+        in one gap-free order rather than forking.
+        """
         cost_json = json.dumps(cost_data) if cost_data is not None else None
+        created_at = datetime.now(timezone.utc)
+        expires_dt = as_utc(expires_at)
+        verified_dt = as_utc(last_verified_at) if last_verified_at else None
         async with self.pool.connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    INSERT INTO approval_audit_logs (
-                        thread_id, alert, cost_data, logs_snapshot, runbook_id,
-                        chunk_id, runbook_passage, root_cause, target_service,
-                        proposed_action, decision, expires_at,
-                        runbook_is_stale, staleness_warning, runbook_version,
-                        runbook_content_hash, last_verified_at
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        "SELECT pg_advisory_xact_lock(%s)", (AUDIT_CHAIN_LOCK_KEY,)
                     )
-                    VALUES (
-                        %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s,
-                        'pending', %s::timestamptz,
-                        %s, %s, %s, %s, %s::timestamptz
+                    await cur.execute(
+                        """
+                        SELECT row_hash FROM approval_audit_logs
+                        WHERE row_hash IS NOT NULL
+                        ORDER BY id DESC LIMIT 1
+                        """
                     )
-                    ON CONFLICT (thread_id) DO NOTHING
-                    RETURNING id
-                    """,
-                    (
-                        thread_id,
-                        alert,
-                        cost_json,
-                        logs_snapshot,
-                        runbook_id,
-                        chunk_id,
-                        runbook_passage,
-                        root_cause,
-                        target_service,
-                        proposed_action,
-                        expires_at,
-                        bool(runbook_is_stale),
-                        staleness_warning,
-                        runbook_version,
-                        runbook_content_hash,
-                        last_verified_at,
-                    ),
-                )
-                return await cur.fetchone() is not None
+                    head = await cur.fetchone()
+                    prev_hash = head["row_hash"] if head else GENESIS_HASH
+                    row_hash = compute_row_hash(
+                        {
+                            "thread_id": thread_id,
+                            "alert": alert,
+                            "cost_data": cost_data,
+                            "logs_snapshot": logs_snapshot,
+                            "runbook_id": runbook_id,
+                            "chunk_id": chunk_id,
+                            "runbook_passage": runbook_passage,
+                            "root_cause": root_cause,
+                            "target_service": target_service,
+                            "proposed_action": proposed_action,
+                            "expires_at": expires_dt,
+                            "created_at": created_at,
+                            "runbook_is_stale": bool(runbook_is_stale),
+                            "staleness_warning": staleness_warning,
+                            "runbook_version": runbook_version,
+                            "runbook_content_hash": runbook_content_hash,
+                            "last_verified_at": verified_dt,
+                        },
+                        prev_hash,
+                    )
+                    await cur.execute(
+                        """
+                        INSERT INTO approval_audit_logs (
+                            thread_id, alert, cost_data, logs_snapshot, runbook_id,
+                            chunk_id, runbook_passage, root_cause, target_service,
+                            proposed_action, decision, expires_at,
+                            runbook_is_stale, staleness_warning, runbook_version,
+                            runbook_content_hash, last_verified_at, created_at,
+                            prev_hash, row_hash
+                        )
+                        VALUES (
+                            %s, %s, %s::jsonb, %s, %s, %s, %s, %s, %s, %s,
+                            'pending', %s::timestamptz,
+                            %s, %s, %s, %s, %s::timestamptz, %s::timestamptz,
+                            %s, %s
+                        )
+                        ON CONFLICT (thread_id) DO NOTHING
+                        RETURNING id
+                        """,
+                        (
+                            thread_id,
+                            alert,
+                            cost_json,
+                            logs_snapshot,
+                            runbook_id,
+                            chunk_id,
+                            runbook_passage,
+                            root_cause,
+                            target_service,
+                            proposed_action,
+                            expires_dt,
+                            bool(runbook_is_stale),
+                            staleness_warning,
+                            runbook_version,
+                            runbook_content_hash,
+                            verified_dt,
+                            created_at,
+                            prev_hash,
+                            row_hash,
+                        ),
+                    )
+                    return await cur.fetchone() is not None
 
     async def claim_approval(self, thread_id: str) -> bool:
         """Atomically claim an approval under a time-boxed execution lease.
@@ -655,31 +735,60 @@ class Database:
         execution_result: str | None,
         drift_reason: str | None = None,
     ) -> bool:
-        """Finalize a claimed/pending audit row exactly once. Returns True if updated."""
+        """Finalize a claimed/pending audit row exactly once, sealing it with a decision hash.
+
+        Returns True if updated.
+        """
         if decision not in {"approved", "rejected", "expired"}:
             raise ValueError(f"Unsupported audit decision: {decision!r}")
+        decided_at = datetime.now(timezone.utc)
         async with self.pool.connection() as conn:
-            async with conn.cursor() as cur:
-                await cur.execute(
-                    """
-                    UPDATE approval_audit_logs
-                    SET decision = %s,
-                        approver_id = %s,
-                        execution_result = %s,
-                        drift_reason = %s,
-                        decided_at = now()
-                    WHERE thread_id = %s
-                      AND decision IN ('processing', 'pending')
-                    """,
-                    (
-                        decision,
-                        approver_id,
-                        execution_result,
-                        drift_reason,
-                        thread_id,
-                    ),
-                )
-                return cur.rowcount > 0
+            async with conn.transaction():
+                async with conn.cursor() as cur:
+                    await cur.execute(
+                        """
+                        SELECT row_hash FROM approval_audit_logs
+                        WHERE thread_id = %s AND decision IN ('processing', 'pending')
+                        FOR UPDATE
+                        """,
+                        (thread_id,),
+                    )
+                    row = await cur.fetchone()
+                    if row is None:
+                        return False
+                    decision_hash = compute_decision_hash(
+                        {
+                            "row_hash": row["row_hash"],
+                            "decision": decision,
+                            "approver_id": approver_id,
+                            "execution_result": execution_result,
+                            "drift_reason": drift_reason,
+                            "decided_at": decided_at,
+                        }
+                    )
+                    await cur.execute(
+                        """
+                        UPDATE approval_audit_logs
+                        SET decision = %s,
+                            approver_id = %s,
+                            execution_result = %s,
+                            drift_reason = %s,
+                            decided_at = %s,
+                            decision_hash = %s
+                        WHERE thread_id = %s
+                          AND decision IN ('processing', 'pending')
+                        """,
+                        (
+                            decision,
+                            approver_id,
+                            execution_result,
+                            drift_reason,
+                            decided_at,
+                            decision_hash,
+                            thread_id,
+                        ),
+                    )
+                    return cur.rowcount > 0
 
     async def get_approval(self, thread_id: str) -> dict[str, Any] | None:
         """Fetch the approval audit record for a thread."""
@@ -693,7 +802,7 @@ class Database:
                            expires_at, execution_result, created_at, decided_at,
                            runbook_is_stale, staleness_warning, runbook_version,
                            runbook_content_hash, last_verified_at, drift_reason,
-                           claimed_until
+                           claimed_until, prev_hash, row_hash, decision_hash
                     FROM approval_audit_logs
                     WHERE thread_id = %s
                     """,
@@ -714,6 +823,21 @@ class Database:
             if isinstance(value, datetime):
                 entry[key] = value.isoformat()
         return entry
+
+    async def chain_rows(self) -> list[dict[str, Any]]:
+        """Load the hashed columns of every audit row in insertion order."""
+        columns = ", ".join(CHAIN_COLUMNS)
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    f"SELECT {columns} FROM approval_audit_logs ORDER BY id ASC"
+                )
+                rows = await cur.fetchall()
+        return [dict(row) for row in rows]
+
+    async def verify_chain(self) -> dict[str, Any]:
+        """Verify row hashes, chain links, and decision hashes of the audit log."""
+        return verify_chain(await self.chain_rows())
 
     async def list_eval_records(self) -> list[dict[str, Any]]:
         """Return completed approved/rejected rows formatted for golden eval export."""
@@ -767,10 +891,11 @@ class InMemoryApprovalAudit:
         runbook_content_hash: str | None = None,
         last_verified_at: str | None = None,
     ) -> bool:
+        """Insert a pending audit row at the head of the hash chain (idempotent)."""
         async with self._lock:
             if thread_id in self._rows:
                 return False
-            self._rows[thread_id] = {
+            row: dict[str, Any] = {
                 "id": len(self._rows) + 1,
                 "thread_id": thread_id,
                 "alert": alert,
@@ -796,6 +921,12 @@ class InMemoryApprovalAudit:
                 "last_verified_at": last_verified_at,
                 "drift_reason": None,
             }
+            hashed = [other for other in self._rows.values() if other.get("row_hash")]
+            head = max(hashed, key=lambda other: other["id"], default=None)
+            row["prev_hash"] = head["row_hash"] if head else GENESIS_HASH
+            row["row_hash"] = compute_row_hash(row, row["prev_hash"])
+            row["decision_hash"] = None
+            self._rows[thread_id] = row
             return True
 
     @staticmethod
@@ -856,7 +987,12 @@ class InMemoryApprovalAudit:
             row["execution_result"] = execution_result
             row["drift_reason"] = drift_reason
             row["decided_at"] = self._utcnow().isoformat()
+            row["decision_hash"] = compute_decision_hash(row)
             return True
+
+    async def verify_chain(self) -> dict[str, Any]:
+        """Verify the in-memory audit hash chain."""
+        return verify_chain(self._rows.values())
 
     async def get_approval(self, thread_id: str) -> dict[str, Any] | None:
         row = self._rows.get(thread_id)

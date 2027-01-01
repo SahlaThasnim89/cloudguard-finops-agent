@@ -37,6 +37,7 @@ from app.config import (
     load_env,
 )
 from app.materiality import classify_chunk_drift
+from app.redaction import redact_sensitive_data
 from app.runbooks import InMemoryRunbooks, RunbookMatch, RunbookRetriever
 
 logger = logging.getLogger(__name__)
@@ -425,13 +426,18 @@ async def approval_gate_node(
     """
     expires_at = state.get("expires_at") or compute_expires_at()
 
+    # Telemetry is attacker-influenceable: redact secrets and personal data
+    # before it is persisted to the audit log or sent to Slack.
+    alert_text = redact_sensitive_data(state.get("alert", ""))
+    logs_snapshot = redact_sensitive_data(state.get("logs", ""))
+
     created_pending = False
     if audit is not None:
         created_pending = await audit.record_pending(
             thread_id=state.get("thread_id") or "unknown",
-            alert=state.get("alert", ""),
+            alert=alert_text,
             cost_data=state.get("cost_data") or {},
-            logs_snapshot=state.get("logs", ""),
+            logs_snapshot=logs_snapshot,
             runbook_id=state.get("runbook_id"),
             chunk_id=state.get("chunk_id"),
             runbook_passage=state.get("runbook_passage", ""),
@@ -452,7 +458,7 @@ async def approval_gate_node(
 
             await send_approval_request(
                 thread_id=state.get("thread_id") or "",
-                alert=state.get("alert", ""),
+                alert=alert_text,
                 cost_data=state.get("cost_data") or {},
                 target_service=state.get("target_service", ""),
                 runbook_id=state.get("runbook_id"),

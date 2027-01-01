@@ -22,6 +22,7 @@ service container). For Neon, either the pooled or direct endpoint works.
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import threading
 import time
@@ -39,6 +40,7 @@ from psycopg.conninfo import make_conninfo
 from psycopg.rows import tuple_row
 
 from app.agent import compute_expires_at
+from app.audit_chain import GENESIS_HASH, as_utc
 from app.config import get_approval_lease_seconds, get_database_url, load_env
 from app.ingest import parse_markdown_runbook
 from app.runtime import create_runtime
@@ -603,3 +605,257 @@ def test_approval_flow_over_http_with_postgres(
 
         exported = http.get("/triage/eval-export", headers=auth_headers).json()
         assert thread_id in {record["thread_id"] for record in exported}
+
+        # The tamper-evident chain is exposed over HTTP and covers this row.
+        report = http.get("/audit/verify-chain", headers=auth_headers)
+        assert report.status_code == 200, report.text
+        assert report.json()["valid"] is True
+        assert report.json()["hashed_rows"] >= 1
+        assert report.json()["verified_decisions"] >= 1
+
+
+# ---------------------------------------------------------------------------
+# Tamper-evident hash chain on real PostgreSQL
+# ---------------------------------------------------------------------------
+
+RICH_COST_DATA = {
+    "provider": "AWS",
+    "nested": {"z": [1, 2.5, None, True, "é"], "a": 0.1},
+    "big": 12345678901234,
+    "ratio": 6.9,
+    "unicode": "dépassement ✓",
+}
+
+
+async def _record_rich(runtime: Any, thread_id: str) -> bool:
+    """Insert an audit row whose values are awkward to round-trip through JSONB."""
+    return await runtime.audit.record_pending(
+        thread_id=thread_id,
+        alert="Dépassement de coût — spike reported by ops@corp.example ✓",
+        cost_data=dict(RICH_COST_DATA),
+        logs_snapshot=(
+            "[embedding-worker] ERROR HTTP 429 — tight retry loop\n"
+            "[embedding-worker] WARN throttle quota exceeded"
+        ),
+        runbook_id="RB-429-RETRY-LOOP",
+        chunk_id="RB-429-RETRY-LOOP::chunk-00",
+        runbook_passage="Runbook passage with unicode: ✓ ✓",
+        root_cause="root cause ✓",
+        target_service="embedding-worker",
+        proposed_action="restart_worker",
+        expires_at=(datetime.now(timezone.utc) + timedelta(hours=24)).isoformat(),
+        runbook_version=1,
+        runbook_content_hash="ab" * 32,
+        last_verified_at="2026-12-20T00:00:00Z",
+    )
+
+
+def _reasons(report: dict[str, Any]) -> set[tuple[str, str]]:
+    return {(error["thread_id"], error["reason"]) for error in report["errors"]}
+
+
+def test_hash_chain_round_trips_postgres_types(loop, runtime) -> None:
+    ids = [_new_thread_id() for _ in range(3)]
+    for thread_id in ids:
+        assert _run(loop, _record_rich(runtime, thread_id)) is True
+
+    mine = [row for row in _run(loop, runtime.audit.chain_rows()) if row["thread_id"] in ids]
+    assert [row["id"] for row in mine] == sorted(row["id"] for row in mine)
+    assert all(len(row["row_hash"]) == 64 for row in mine)
+    assert mine[1]["prev_hash"] == mine[0]["row_hash"]
+    assert mine[2]["prev_hash"] == mine[1]["row_hash"]
+    assert mine[0]["prev_hash"] != GENESIS_HASH or mine[0]["id"] == min(
+        row["id"] for row in _run(loop, runtime.audit.chain_rows()) if row["row_hash"]
+    )
+
+    # Every hashed column re-reads to the exact bytes that were hashed: the
+    # chain verifies only if JSONB numbers, unicode, nesting, and timestamptz
+    # all canonicalize identically before and after storage.
+    report = _run(loop, runtime.audit.verify_chain())
+    assert report["valid"] is True, report["first_break"]
+    assert report["hashed_rows"] >= 3
+    assert report["legacy_unhashed_rows"] == 0
+
+    # Finalizing seals the decision with its own hash.
+    assert _run(loop, runtime.audit.claim_approval(ids[0])) is True
+    assert _run(loop, runtime.audit.record_decision(
+        thread_id=ids[0],
+        decision="approved",
+        approver_id="intégration-test",
+        execution_result="Successfully restarted embedding-worker ✓",
+    )) is True
+    sealed = _run(loop, runtime.audit.get_approval(ids[0]))
+    assert len(sealed["decision_hash"]) == 64
+    assert sealed["row_hash"] == mine[0]["row_hash"], "finalizing must not move the chain link"
+    report = _run(loop, runtime.audit.verify_chain())
+    assert report["valid"] is True, report["first_break"]
+    assert report["verified_decisions"] >= 1
+
+    # Timestamps hash identically whatever time zone the session reports them in.
+    inserted = _run(loop, runtime.audit.get_approval(ids[1]))
+    expected_expiry = datetime.fromisoformat(inserted["expires_at"]).isoformat()
+
+    async def read_in_other_zone() -> datetime:
+        async with runtime.database.pool.connection() as conn:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL TIME ZONE 'Asia/Kolkata'")
+                cur = await conn.execute(
+                    "SELECT expires_at FROM approval_audit_logs WHERE thread_id = %s",
+                    (ids[1],),
+                )
+                return (await cur.fetchone())["expires_at"]
+
+    zoned = _run(loop, read_in_other_zone())
+    assert zoned.utcoffset() == timedelta(hours=5, minutes=30)
+    assert as_utc(zoned).isoformat() == expected_expiry
+
+
+def test_hash_chain_concurrent_inserts_do_not_fork(loop, runtime) -> None:
+    before = _run(loop, runtime.audit.verify_chain())["hashed_rows"]
+    ids = [_new_thread_id() for _ in range(8)]
+
+    async def insert_concurrently() -> list[bool]:
+        return list(await asyncio.gather(*(_record_pending(runtime, t) for t in ids)))
+
+    assert _run(loop, insert_concurrently()) == [True] * 8
+
+    rows = {row["thread_id"]: row for row in _run(loop, runtime.audit.chain_rows())}
+    ordered = sorted((rows[thread_id] for thread_id in ids), key=lambda row: row["id"])
+    assert all(
+        ordered[index]["prev_hash"] == ordered[index - 1]["row_hash"]
+        for index in range(1, len(ordered))
+    ), "concurrent inserts must chain in id order, not fork"
+    assert len({row["prev_hash"] for row in ordered}) == len(ordered)
+
+    report = _run(loop, runtime.audit.verify_chain())
+    assert report["valid"] is True, report["first_break"]
+    assert report["hashed_rows"] == before + 8
+
+
+def test_hash_columns_are_protected_by_the_trigger(loop, runtime) -> None:
+    thread_id = _new_thread_id()
+    assert _run(loop, _record_pending(runtime, thread_id)) is True
+
+    # The chain is written once: neither link nor row hash may change, and a
+    # decision hash may not be written before the decision is final.
+    for sql in (
+        "UPDATE approval_audit_logs SET row_hash = repeat('a', 64) WHERE thread_id = %s",
+        "UPDATE approval_audit_logs SET prev_hash = repeat('b', 64) WHERE thread_id = %s",
+        "UPDATE approval_audit_logs SET decision_hash = repeat('c', 64) WHERE thread_id = %s",
+    ):
+        with pytest.raises(psycopg.Error, match="transition"):
+            _fetch_all_sync(loop, runtime, sql, (thread_id,))
+
+    assert _run(loop, runtime.audit.claim_approval(thread_id)) is True
+    with pytest.raises(psycopg.Error, match="transition"):
+        _fetch_all_sync(
+            loop,
+            runtime,
+            "UPDATE approval_audit_logs SET decision_hash = repeat('d', 64) WHERE thread_id = %s",
+            (thread_id,),
+        )
+
+    assert _run(loop, runtime.audit.record_decision(
+        thread_id=thread_id,
+        decision="rejected",
+        approver_id="integration-test",
+        execution_result="Remediation rejected by operator",
+    )) is True
+    with pytest.raises(psycopg.Error, match="finalized"):
+        _fetch_all_sync(
+            loop,
+            runtime,
+            "UPDATE approval_audit_logs SET decision_hash = NULL WHERE thread_id = %s",
+            (thread_id,),
+        )
+    assert _run(loop, runtime.audit.verify_chain())["valid"] is True
+
+
+def test_hash_chain_detects_tampering_with_the_trigger_disabled(loop, runtime) -> None:
+    """The threat model: an attacker with DB privileges disables the trigger."""
+    tampered = _new_thread_id()
+    first, removed, after = (_new_thread_id() for _ in range(3))
+    for thread_id in (tampered, first, removed, after):
+        assert _run(loop, _record_pending(runtime, thread_id)) is True
+    assert _run(loop, runtime.audit.claim_approval(tampered)) is True
+    assert _run(loop, runtime.audit.record_decision(
+        thread_id=tampered,
+        decision="approved",
+        approver_id="real-approver",
+        execution_result="done",
+    )) is True
+    assert _run(loop, runtime.audit.verify_chain())["valid"] is True
+    rows = {row["thread_id"]: row for row in _run(loop, runtime.audit.chain_rows())}
+
+    _fetch_all_sync(
+        loop,
+        runtime,
+        "ALTER TABLE approval_audit_logs DISABLE TRIGGER approval_audit_logs_immutable",
+    )
+    try:
+        # 1. The approver is swapped: only the decision hash notices.
+        _fetch_all_sync(
+            loop, runtime,
+            "UPDATE approval_audit_logs SET approver_id = 'mallory' WHERE thread_id = %s",
+            (tampered,),
+        )
+        report = _run(loop, runtime.audit.verify_chain())
+        assert report["valid"] is False
+        assert (tampered, "decision_hash_mismatch") in _reasons(report)
+
+        # 2. The request itself is rewritten.
+        _fetch_all_sync(
+            loop, runtime,
+            "UPDATE approval_audit_logs SET alert = 'nothing happened' WHERE thread_id = %s",
+            (tampered,),
+        )
+        report = _run(loop, runtime.audit.verify_chain())
+        assert (tampered, "row_hash_mismatch") in _reasons(report)
+
+        # 3. A middle row is deleted: the next row points at a hash nobody holds.
+        #    (The `tampered` row is still altered at this point, so the deleted
+        #    row's successor is not necessarily the first break reported.)
+        _fetch_all_sync(
+            loop, runtime,
+            "DELETE FROM approval_audit_logs WHERE thread_id = %s",
+            (removed,),
+        )
+        report = _run(loop, runtime.audit.verify_chain())
+        assert report["valid"] is False
+        link_error = next(error for error in report["errors"] if error["thread_id"] == after)
+        assert link_error == {
+            "id": rows[after]["id"],
+            "thread_id": after,
+            "reason": "chain_link_mismatch",
+            "expected_prev_hash": rows[first]["row_hash"],
+        }
+
+        # Restore the original bytes: an untampered chain verifies again.
+        _fetch_all_sync(
+            loop, runtime,
+            "UPDATE approval_audit_logs SET alert = %s, approver_id = %s WHERE thread_id = %s",
+            (rows[tampered]["alert"], rows[tampered]["approver_id"], tampered),
+        )
+        ghost = rows[removed]
+        columns = ", ".join(ghost)
+        placeholders = ", ".join(
+            "%s::jsonb" if column == "cost_data" else "%s" for column in ghost
+        )
+        values = tuple(
+            json.dumps(value) if isinstance(value, dict | list) else value
+            for value in ghost.values()
+        )
+        _fetch_all_sync(
+            loop, runtime,
+            f"INSERT INTO approval_audit_logs ({columns}) VALUES ({placeholders})",
+            values,
+        )
+    finally:
+        _fetch_all_sync(
+            loop,
+            runtime,
+            "ALTER TABLE approval_audit_logs ENABLE TRIGGER approval_audit_logs_immutable",
+        )
+
+    report = _run(loop, runtime.audit.verify_chain())
+    assert report["valid"] is True, report["first_break"]
