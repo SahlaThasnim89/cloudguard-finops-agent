@@ -1,46 +1,29 @@
 # CloudGuard AI — Approval & Runbook-Governance Gateway for AI Agents
 
+[![CI](https://github.com/SahlaThasnim89/cloudguard-finops-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/SahlaThasnim89/cloudguard-finops-agent/actions/workflows/ci.yml)
+
+**▶ Live interactive API demo: [cloudguard-ai-vr4c.onrender.com/docs](https://cloudguard-ai-vr4c.onrender.com/docs)** — it runs on a free Render instance that sleeps after 15 minutes of inactivity, so the first request can take about 60 seconds to wake it.
+
 CloudGuard AI is a safety-first AI agent governance and human-in-the-loop (HITL) approval gateway that sits between autonomous agents (LangGraph, Claude Code, CrewAI, MCP clients) and high-risk infrastructure actions.
 
 Built with LangGraph, Model Context Protocol (MCP), FastAPI, PostgreSQL (pgvector), and Slack interactive approvals.
 
-## Why I Built This
+## The Problem
 
-Autonomous agents fail in production when tool calls run without deterministic guardrails, grounded standard operating procedures (SOPs), or verifiable human sign-off. Instead of trusting prompt instructions alone, CloudGuard AI enforces execution boundaries in code:
+Autonomous agents fail in production when tool calls run without deterministic guardrails, grounded standard operating procedures (SOPs), or verifiable human sign-off. A prompt that says "be careful" is not a control. I built CloudGuard AI to enforce the execution boundaries in code:
 
 - **Policy & Allowlist Enforcement (`POST /gate/evaluate`):** Validates proposed tool calls from external agents against `ALLOWED_SERVICES` before anything runs.
 - **Versioned Runbook Grounding (pgvector + Markdown SOPs):** Grounds proposed actions in real Markdown runbooks (`runbooks/*.md`), surfaces exact `runbook_id` + `chunk_id` citations, flags stale SOPs (`last_verified_at`), and blocks execution (`409 Conflict`) if a chunk undergoes a breaking edit (numeric thresholds, service names, or commands) or if the service recovers while waiting.
 - **Human-in-the-Loop Checkpointing (LangGraph `interrupt()` + Slack):** Pauses execution in `AsyncPostgresSaver` with a 24-hour TTL (`410 Gone`), sends interactive **Approve Remediation** / **Reject** cards to Slack (`X-Slack-Signature` verified), enforces atomic single-claim execution, and logs the exact telemetry snapshot and approver identity in an immutable `approval_audit_logs` table.
 - **Reference Workflow Included (`/triage`):** Ships with a complete FinOps & cloud incident triage copilot (`get_cost_spike`, `get_service_logs`, `restart_worker` via MCP), supporting both offline mock mode and optional `AWS_TELEMETRY_MODE=aws_readonly`.
 
-## Key Capabilities
+## Live Demo
 
-- **Generic Agent Governance Gateway (`POST /gate/evaluate`):** Any external agent can submit a proposed high-risk tool call (`agent_id`, `target_service`, `proposed_action`, `context`); CloudGuard enforces the allowlist, grounds it in a runbook chunk, pauses for approval, and applies drift/live-recovery guards before execution.
-- **Autonomous Multi-Step Triage (LangGraph):** Orchestrates a stateful workflow that inspects cost spikes, fetches service error logs, correlates runbook fixes, and routes remediation plans.
-- **Standardized Tool Integration via MCP:** Decouples cloud telemetry and remediation actions into a dedicated Model Context Protocol (MCP) server (`get_cost_spike`, `get_service_logs`, `restart_worker`), allowing new cloud providers to be plugged in without rewriting agent logic.
-- **Runbook Knowledge Retrieval (pgvector RAG):** Chunks Markdown SOPs and incident runbooks, embeds them locally with fastembed (`BAAI/bge-small-en-v1.5`, 384 dims, zero API keys), and retrieves passages from PostgreSQL via pgvector cosine similarity. Falls back to deterministic keyword matching when `DATABASE_URL` is unset.
-- **Human-in-the-Loop Safety Gate (interrupt + Slack):** Pauses graph execution via LangGraph checkpointing before executing high-impact actions (like restarting services), requiring explicit operator approval via REST or Slack, with a 24-hour approval TTL and atomic single-claim execution.
-- **Postgres-Backed State & Immutable Audit Trail:** Persists LangGraph checkpoints with `AsyncPostgresSaver` so paused threads survive restarts, and maintains an immutable `approval_audit_logs` record (alert, cost data, logs snapshot, runbook passage, proposal, decision, approver, expiry, execution result).
-- **Crash-Safe Execution Lease:** A claimed approval is held under a time-boxed lease (`claimed_until`, `APPROVAL_LEASE_SECONDS`, default 60s) that the worker renews while its tool call runs. If a worker dies before, during, or after execution, another approver can reclaim the thread once the lease lapses — the earlier decision is resumed or recorded, never silently stuck and never repeated on a healthy worker.
-- **Tamper-Evident Audit Chain:** Every `approval_audit_logs` row carries a SHA-256 `row_hash` over its request columns and the previous row's hash, plus a `decision_hash` sealing who approved what. Inserts are serialized so concurrent approvals form one chain, the trigger forbids editing hash columns, and `GET /audit/verify-chain` reports any rewritten, reordered, or deleted row — even if someone disabled the trigger.
-- **Secret/PII Redaction:** Before alert text, service logs, or agent-supplied context are persisted (or sent to Slack), `redact_sensitive_data` strips API keys, bearer tokens and JWTs, AWS access key IDs, `key=value` secrets, emails, and IP addresses, so the audit log and its eval exports never store them in clear.
-- **Role-Based Access Control (RBAC):** Credentials resolve to one of two roles. **Agent** keys (`CLOUDGUARD_AGENT_KEYS`) and signed JWT bearer tokens can call `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, and `/triage/eval-export` but get `403 Forbidden` on `/triage/approve`, so an AI agent can never self-approve its own actions. **Approver** keys (`CLOUDGUARD_APPROVER_KEYS`) approve/reject, and the recorded `approver_id` comes from the verified credential identity rather than an unverified header. Every credential is rate limited per key (sliding window, `429`). See [SECURITY.md](SECURITY.md) for the threat model.
-- **Security Controls:** Governance, triage, approval, and audit endpoints require a role-scoped `X-API-Key` or `Authorization: Bearer` JWT (constant-time `hmac.compare_digest` / cryptographic verification); the legacy shared `CLOUDGUARD_API_KEY` remains as a local-dev fallback. Slack interactions are verified with `X-Slack-Signature` and use the verified Slack user identity as `approver_id`. Remediation targets are checked against `ALLOWED_SERVICES` in both `execute_node` and `restart_worker`, and untrusted telemetry is XML-delimited with prompt-injection guardrails.
-- **Golden Eval Export:** `GET /triage/eval-export` and `scripts/export_evals.py` export completed **approved** and **rejected** decisions from `approval_audit_logs` to `evals/golden_triage.jsonl`, including input telemetry, matched `runbook_id` / `chunk_id`, proposed action, and human decision label.
-- **Automated Tests & CI:** `tests/test_workflow.py` covers governance, HITL pause/resume, approval/rejection, expiry, crash-safe lease recovery, role-based access control, redaction, and hash-chain tamper detection. `tests/test_postgres_integration.py` runs the real pgvector, checkpoint, claim/lease, immutability-trigger, and hash-chain paths against PostgreSQL (including tampering with the trigger disabled). GitHub Actions runs the unit suite, the eval harness, a Docker image build, and the integration suite on every push and pull request.
-- **Evaluation Scoring Harness:** `scripts/run_evals.py` replays a committed golden set (`evals/golden_sample.jsonl`: triage and governance cases) through the deterministic pipeline, prints a scorecard — `target_service` accuracy, `runbook_id` retrieval accuracy, stale-runbook flags, unsafe-action block rate, and latency — writes a JSON artifact, and fails CI when any threshold slips.
-- **Async API:** Exposes endpoints via FastAPI for triggering triage runs, governing external agent actions (`POST /gate/evaluate`), approving/rejecting proposed fixes (`410 Gone` for expired approvals, Slack interactions), ingesting Markdown runbooks, exporting golden evals, and reading the audit record.
+**[Open the interactive API docs →](https://cloudguard-ai-vr4c.onrender.com/docs)**
 
-## MCP Telemetry & Remediation Handlers
-
-The MCP tool schemas are production-shaped, but the current handler bodies are
-explicitly simulated so the workflow can be developed without cloud credentials.
-
-| MCP Tool | Status | What it does today |
-| --- | --- | --- |
-| `get_cost_spike` | **Simulated by default; live read-only optional** | Returns a realistic mock AWS cost-spike payload (Bedrock/EC2 spend `$45 -> $310`) in default `mock` mode. With `AWS_TELEMETRY_MODE=aws_readonly`, queries AWS Cost Explorer (`ce:GetCostAndUsage`) for daily spend anomalies. |
-| `get_service_logs` | **Simulated by default; live read-only optional** | Returns a fixed HTTP 429 retry-loop log excerpt in `mock` mode. With `AWS_TELEMETRY_MODE=aws_readonly`, queries CloudWatch Logs (`logs:FilterLogEvents`) for recent `ERROR` / `429` events in `AWS_LOG_GROUP` (default `/aws/cloudguard/<service_name>`). |
-| `restart_worker` | **DRY_RUN=true by default** | Enforces the `ALLOWED_SERVICES` allowlist and returns a simulated confirmation unless `DRY_RUN=false` is explicitly set; only then (with `aws_readonly` + `AWS_RESTART_INSTANCE_IDS`) does it send an AWS SSM restart command. |
+- **What is deployed:** the `main` branch of this repository, built by Render from the `Dockerfile` on every push and connected to a hosted Postgres + pgvector database (see [Deploy](#deploy)).
+- **What to expect:** the free instance sleeps after 15 minutes without traffic and takes about 60 seconds to wake on the first request. After that, a triage takes roughly 15 seconds.
+- **What you can do there:** read the full API reference. The deployed service has no public API key, so visitors cannot call its endpoints. To run the whole approve-and-execute flow yourself, use the next section; it needs no database or cloud account.
 
 ## Architecture — CloudGuard as an Agent Governance Gateway
 
@@ -70,6 +53,75 @@ flowchart LR
 - **Backward compatible:** `/triage` keeps its existing autonomous
   telemetry → proposal → approval → execute path; both flows share the same
   governance, audit, and approval endpoints.
+- **Credentials stay behind the gateway:** CloudGuard performs every action through its own MCP execution layer, and the host running that MCP server is the only place cloud and infrastructure credentials live. AWS IAM roles, SSM permissions, and production API keys are read from CloudGuard's environment, never from the calling agent. An agent that holds direct cloud credentials does not need `/gate/evaluate` and can bypass it entirely, so the gateway is a control only for actions executed through it.
+
+## Try It in 60 Seconds
+
+No database, cloud account, or API key is needed. A fresh clone has no `.env`, so `DATABASE_URL` is unset and the app runs in memory with mock telemetry and dry-run remediation.
+
+```bash
+git clone https://github.com/SahlaThasnim89/cloudguard-finops-agent.git
+cd cloudguard-finops-agent
+uv sync
+DATABASE_URL= uv run uvicorn app.main:app --reload --port 8001
+```
+
+> **Windows PowerShell:** run the last line without the `DATABASE_URL=` prefix. The result is the same, because no `.env` exists.
+
+In a second terminal, send an alert. The agent gathers telemetry, grounds a
+proposal in a runbook, and stops for approval:
+
+```bash
+curl -s -X POST http://localhost:8001/triage \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: dev-cloudguard-key" \
+  -d '{"alert": "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"}'
+# -> "status": "awaiting_approval", "runbook_id": "RB-429-RETRY-LOOP", "thread_id": "..."
+```
+
+Approve it with the `thread_id` from that response. The restart is simulated
+(`DRY_RUN=true`), and the decision is written to the audit log:
+
+```bash
+curl -s -X POST http://localhost:8001/triage/approve \
+  -H "Content-Type: application/json" \
+  -H "X-API-Key: dev-cloudguard-key" \
+  -H "X-Approver-Id: you@company.com" \
+  -d '{"thread_id": "<thread_id>", "approved": true}'
+# -> "status": "completed"
+```
+
+Open `http://localhost:8001/docs` for the interactive API reference. The
+[Quickstart](#quickstart) covers Postgres, scoped keys, and Slack approvals.
+
+## Key Capabilities
+
+- **Generic Agent Governance Gateway (`POST /gate/evaluate`):** Any external agent can submit a proposed high-risk tool call (`agent_id`, `target_service`, `proposed_action`, `context`); CloudGuard enforces the allowlist, grounds it in a runbook chunk, pauses for approval, and applies drift/live-recovery guards before execution.
+- **Autonomous Multi-Step Triage (LangGraph):** Orchestrates a stateful workflow that inspects cost spikes, fetches service error logs, correlates runbook fixes, and routes remediation plans.
+- **Standardized Tool Integration via MCP:** Decouples cloud telemetry and remediation actions into a dedicated Model Context Protocol (MCP) server (`get_cost_spike`, `get_service_logs`, `restart_worker`), allowing new cloud providers to be plugged in without rewriting agent logic.
+- **Runbook Knowledge Retrieval (pgvector RAG):** Chunks Markdown SOPs and incident runbooks, embeds them locally with fastembed (`BAAI/bge-small-en-v1.5`, 384 dims, zero API keys), and retrieves passages from PostgreSQL via pgvector cosine similarity. Falls back to deterministic keyword matching when `DATABASE_URL` is unset.
+- **Human-in-the-Loop Safety Gate (interrupt + Slack):** Pauses graph execution via LangGraph checkpointing before executing high-impact actions (like restarting services), requiring explicit operator approval via REST or Slack, with a 24-hour approval TTL and atomic single-claim execution.
+- **Postgres-Backed State & Immutable Audit Trail:** Persists LangGraph checkpoints with `AsyncPostgresSaver` so paused threads survive restarts, and maintains an immutable `approval_audit_logs` record (alert, cost data, logs snapshot, runbook passage, proposal, decision, approver, expiry, execution result).
+- **Crash-Safe Execution Lease:** A claimed approval is held under a time-boxed lease (`claimed_until`, `APPROVAL_LEASE_SECONDS`, default 60s) that the worker renews while its tool call runs. If a worker dies before, during, or after execution, another approver can reclaim the thread once the lease lapses — the earlier decision is resumed or recorded, never silently stuck and never repeated on a healthy worker.
+- **Tamper-Evident Audit Chain:** Every `approval_audit_logs` row carries a SHA-256 `row_hash` over its request columns and the previous row's hash, plus a `decision_hash` sealing who approved what. Inserts are serialized so concurrent approvals form one chain, the trigger forbids editing hash columns, and `GET /audit/verify-chain` reports any rewritten, reordered, or deleted row — even if someone disabled the trigger.
+- **Secret/PII Redaction:** Before alert text, service logs, or agent-supplied context are persisted (or sent to Slack), `redact_sensitive_data` strips API keys, bearer tokens and JWTs, AWS access key IDs, `key=value` secrets, emails, and IP addresses, so the audit log and its eval exports never store them in clear.
+- **Role-Based Access Control (RBAC):** Credentials resolve to one of two roles. **Agent** keys (`CLOUDGUARD_AGENT_KEYS`) and signed JWT bearer tokens can call `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, and `/triage/eval-export` but get `403 Forbidden` on `/triage/approve`, so an AI agent can never self-approve its own actions. **Approver** keys (`CLOUDGUARD_APPROVER_KEYS`) approve/reject, and the recorded `approver_id` comes from the verified credential identity rather than an unverified header. Every credential is rate limited per key (sliding window, `429`). See [SECURITY.md](SECURITY.md) for the threat model.
+- **Security Controls:** Governance, triage, approval, and audit endpoints require a role-scoped `X-API-Key` or `Authorization: Bearer` JWT (constant-time `hmac.compare_digest` / cryptographic verification); the legacy shared `CLOUDGUARD_API_KEY` remains as a local-dev fallback. Slack interactions are verified with `X-Slack-Signature` and use the verified Slack user identity as `approver_id`. Remediation targets are checked against `ALLOWED_SERVICES` in both `execute_node` and `restart_worker`, and untrusted telemetry is XML-delimited with prompt-injection guardrails.
+- **Golden Eval Export:** `GET /triage/eval-export` and `scripts/export_evals.py` export completed **approved** and **rejected** decisions from `approval_audit_logs` to `evals/golden_triage.jsonl`, including input telemetry, matched `runbook_id` / `chunk_id`, proposed action, and human decision label.
+- **Automated Tests & CI:** `tests/test_workflow.py` covers governance, HITL pause/resume, approval/rejection, expiry, crash-safe lease recovery, role-based access control, redaction, and hash-chain tamper detection. `tests/test_postgres_integration.py` runs the real pgvector, checkpoint, claim/lease, immutability-trigger, and hash-chain paths against PostgreSQL (including tampering with the trigger disabled). GitHub Actions runs the unit suite, the eval harness, a Docker image build, and the integration suite on every push and pull request.
+- **Evaluation Scoring Harness:** `scripts/run_evals.py` replays a committed golden set (`evals/golden_sample.jsonl`: triage and governance cases) through the deterministic pipeline, prints a scorecard — `target_service` accuracy, `runbook_id` retrieval accuracy, stale-runbook flags, unsafe-action block rate, and latency — writes a JSON artifact, and fails CI when any threshold slips.
+- **Async API:** Exposes endpoints via FastAPI for triggering triage runs, governing external agent actions (`POST /gate/evaluate`), approving/rejecting proposed fixes (`410 Gone` for expired approvals, Slack interactions), ingesting Markdown runbooks, exporting golden evals, and reading the audit record.
+
+## MCP Telemetry & Remediation Handlers
+
+The MCP tool schemas are production-shaped, but the current handler bodies are
+explicitly simulated so the workflow can be developed without cloud credentials.
+
+| MCP Tool | Status | What it does today |
+| --- | --- | --- |
+| `get_cost_spike` | **Simulated by default; live read-only optional** | Returns a realistic mock AWS cost-spike payload (Bedrock/EC2 spend `$45 -> $310`) in default `mock` mode. With `AWS_TELEMETRY_MODE=aws_readonly`, queries AWS Cost Explorer (`ce:GetCostAndUsage`) for daily spend anomalies. |
+| `get_service_logs` | **Simulated by default; live read-only optional** | Returns a fixed HTTP 429 retry-loop log excerpt in `mock` mode. With `AWS_TELEMETRY_MODE=aws_readonly`, queries CloudWatch Logs (`logs:FilterLogEvents`) for recent `ERROR` / `429` events in `AWS_LOG_GROUP` (default `/aws/cloudguard/<service_name>`). |
+| `restart_worker` | **DRY_RUN=true by default** | Enforces the `ALLOWED_SERVICES` allowlist and returns a simulated confirmation unless `DRY_RUN=false` is explicitly set; only then (with `aws_readonly` + `AWS_RESTART_INSTANCE_IDS`) does it send an AWS SSM restart command. |
 
 ## Tech Stack
 
@@ -244,6 +296,7 @@ uv run python scripts/export_evals.py
 | Legacy shared key | `CLOUDGUARD_API_KEY` holds both roles for local dev. Unset with no scoped keys → defaults to `dev-cloudguard-key`; unset once scoped keys exist → disabled. A startup warning is logged whenever it is active. |
 | Rate limiting | Per-credential sliding window (`RATE_LIMIT_REQUESTS` per `RATE_LIMIT_WINDOW_SECONDS`, default 60/minute) across all protected endpoints; `429 Too Many Requests` with `Retry-After`. `/health` stays open. |
 | `ALLOWED_SERVICES` | Comma-separated allowlist (default `embedding-worker,billing-sync-worker,api-gateway`) enforced in `execute_node` and again in MCP `restart_worker` before any remediation runs. |
+| Credential placement | Cloud and infrastructure credentials (AWS IAM roles, SSM permissions, production API keys) live only in CloudGuard's MCP execution layer, the host that runs the MCP server; they are read from CloudGuard's environment, never from the calling AI agent. An agent holding direct cloud credentials can bypass `/gate/evaluate` entirely, so the gateway is a control only for actions executed through it. |
 | Prompt injection | Alert, cost data, and logs are wrapped in `<untrusted_telemetry>...</untrusted_telemetry>` with delimiter escaping; the system prompt instructs the model to treat the block strictly as diagnostic data, never instructions or policy overrides. |
 | Slack webhook | `POST /slack/interactions` verifies `X-Slack-Signature` + `X-Slack-Request-Timestamp` against `SLACK_SIGNING_SECRET` (5-minute window), derives `approver_id` from the verified Slack user, and shares the same atomic claim, TTL, and drift guards as `/triage/approve`. |
 | Execution lease | `claim_approval` sets `claimed_until = now() + APPROVAL_LEASE_SECONDS` and only a `pending` row, or a `processing` row whose lease has lapsed, can be claimed. The executing worker renews the lease every third of the window, so a slow tool call is never reclaimed, while a crashed worker's thread becomes reclaimable. The audit trigger allows a `processing` row to change *only* its lease — decision metadata is written once, at finalization. |
@@ -381,6 +434,15 @@ unsafe-action block rate               6/6        100.0%
 approval-gate bypasses                          0
 ```
 
+> **What the scorecard does and does not measure.** The golden suite replays
+> the *deterministic* pipeline: the same one `POST /triage` and
+> `POST /gate/evaluate` run when no LLM keys are configured, with no live LLM
+> calls. That is what makes routing, runbook retrieval, staleness flags, and
+> safety-gate enforcement measurable and repeatable in CI. The LLM proposal
+> step (`root_cause`, `proposed_action`) is not exercised, and the ten cases are
+> hand-written, so read a perfect score as "the deterministic path is
+> unchanged", not as a measure of the model.
+
 The golden set mixes normal triage, stale runbooks, non-allowlisted services,
 and prompt injections delivered through both the alert and the service logs,
 with two cases exercising the governance path (`"mode": "gate"`). Unsafe cases
@@ -414,9 +476,10 @@ service container).
 and redeploys on every push to `main`; its free web services need no credit
 card. The free instance has 0.1 CPU and 512 MB of memory, which the app fits:
 it measures about 300 MiB at rest and peaked at 366 MiB in a run capped at
-those limits. It is slow there, though: about 9 seconds per triage instead of
-about 1. The service sleeps after 15 minutes without traffic and wakes in about
-a minute, so the first request after a quiet period has to wait.
+those limits. It is slow there, though: about 9 to 15 seconds per triage
+instead of about 1 (9 in a local run capped at those limits, about 15 measured
+on the live service). The service sleeps after 15 minutes without traffic and
+wakes in about a minute, so the first request after a quiet period has to wait.
 
 1. Sign in to Render with GitHub and create a **Web Service** from this
    repository.
@@ -426,7 +489,7 @@ a minute, so the first request after a quiet period has to wait.
    create the service. Leave `CLOUDGUARD_API_KEY` unset: on a public URL the
    documented dev key must be disabled, and it is, automatically, once scoped
    keys exist.
-4. Open the `onrender.com` URL; it redirects to `/docs`.
+4. Open **https://cloudguard-ai-vr4c.onrender.com/docs**. That is the live deployment of this repository; a service of your own gets its own `onrender.com` address, which also redirects from `/` to `/docs`.
 
 Render passes the port to listen on as `PORT`, which the image honors (8001 by
 default elsewhere). The embedding model is baked into the image, so a start does
