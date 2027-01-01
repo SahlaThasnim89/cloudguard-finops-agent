@@ -31,9 +31,8 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 WORKDIR /app
 
-# UID 1000 is the user Hugging Face Spaces runs the container as. Using the
-# same id here, with a real home directory, keeps library caches writable on
-# every platform (several libraries resolve "~" through the passwd entry).
+# Run as a non-root user with a real home directory, so that library caches
+# resolving "~" through the passwd entry stay writable on every platform.
 RUN useradd --create-home --uid 1000 appuser
 
 COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
@@ -47,6 +46,9 @@ USER appuser
 EXPOSE 8001
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-    CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=3)"
+    CMD python -c "import os, urllib.request; urllib.request.urlopen('http://127.0.0.1:' + os.environ.get('PORT', '8001') + '/health', timeout=3)"
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8001"]
+# Hosts such as Render and Cloud Run inject PORT (10000 and 8080 by default
+# there); anything else gets 8001. `exec` keeps uvicorn as PID 1 so it receives
+# SIGTERM on shutdown.
+CMD ["sh", "-c", "exec uvicorn app.main:app --host 0.0.0.0 --port ${PORT:-8001}"]
