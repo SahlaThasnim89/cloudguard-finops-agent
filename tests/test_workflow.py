@@ -9,10 +9,14 @@ These tests exercise the FastAPI endpoints through TestClient with:
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import hmac
 import json
+import subprocess
+import sys
 import time
+import warnings
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from dataclasses import replace
@@ -20,14 +24,22 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
 from urllib.parse import urlencode
 
+import jwt as pyjwt
 import pytest
 from fastapi.testclient import TestClient
+from langgraph.types import Command
 
 import app.agent as agent_module
+import app.auth as auth_module
 import app.main as main_module
 import app.mcp_server as mcp_server_module
 import app.slack as slack_module
+from app.config import PROJECT_ROOT
+from app.audit_chain import GENESIS_HASH
+from app.db import InMemoryApprovalAudit
+from app.redaction import redact_sensitive_data
 from app.runbooks import InMemoryRunbooks
+from tests.fakes import default_mcp_state, fake_tool_set
 
 API_KEY = "test-cloudguard-key"
 AUTH_HEADERS = {"X-API-Key": API_KEY}
@@ -35,60 +47,11 @@ APPROVER_ID = "oncall@example.com"
 APPROVER_HEADERS = {**AUTH_HEADERS, "X-Approver-Id": APPROVER_ID}
 DEFAULT_ALERT = "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"
 
-MOCK_COST_DATA: dict[str, Any] = {
-    "provider": "AWS",
-    "services": ["Bedrock", "EC2"],
-    "window_hours": 24,
-    "normal_daily_cost_usd": 45.0,
-    "current_daily_cost_usd": 310.0,
-    "spike_multiplier": 6.9,
-    "currency": "USD",
-    "reason_hint": "High retry loop on embedding-worker-pod",
-    "detected_at": "2026-12-11T18:05:00Z",
-}
-MOCK_LOGS = (
-    "[embedding-worker] WARN bedrock.embed invoke failed: "
-    "HTTP 429 Too Many Requests (throttle quota exceeded)\n"
-    "[embedding-worker] ERROR no backoff/jitter configured, retrying in tight loop"
-)
-
-
-class FakeMCPTool:
-    """In-process stand-in for a LangChain MCP tool."""
-
-    def __init__(
-        self,
-        name: str,
-        calls: list[tuple[str, dict[str, Any]]],
-        responses: dict[str, Any],
-    ) -> None:
-        self.name = name
-        self._calls = calls
-        self._responses = responses
-
-    async def ainvoke(self, args: dict[str, Any]) -> Any:
-        self._calls.append((self.name, dict(args)))
-        if self.name == "get_cost_spike":
-            return dict(self._responses["cost_data"])
-        if self.name == "get_service_logs":
-            return self._responses["logs"]
-        if self.name == "restart_worker":
-            delay = float(self._responses.get("restart_delay", 0) or 0)
-            if delay:
-                await asyncio.sleep(delay)
-            service = args.get("service_name", "")
-            return f"Successfully restarted {service}: pod rescheduled."
-        raise AssertionError(f"Unexpected MCP tool call: {self.name}")
-
 
 @pytest.fixture
 def mcp_state() -> dict[str, Any]:
     """Mutable telemetry responses returned by the fake MCP tools."""
-    return {
-        "cost_data": dict(MOCK_COST_DATA),
-        "logs": MOCK_LOGS,
-        "restart_delay": 0,
-    }
+    return default_mcp_state()
 
 
 @pytest.fixture
@@ -100,10 +63,7 @@ def mcp_calls(
 
     @asynccontextmanager
     async def fake_open_mcp_tools():
-        yield {
-            name: FakeMCPTool(name, calls, mcp_state)
-            for name in ("get_cost_spike", "get_service_logs", "restart_worker")
-        }
+        yield fake_tool_set(calls, mcp_state)
 
     monkeypatch.setattr(agent_module, "_open_mcp_tools", fake_open_mcp_tools)
     return calls
@@ -114,9 +74,22 @@ def client(
     monkeypatch: pytest.MonkeyPatch,
     mcp_calls: list[tuple[str, dict[str, Any]]],
 ) -> TestClient:
-    """TestClient backed by the deterministic in-memory runtime."""
+    """TestClient backed by the deterministic in-memory runtime.
+
+    Auth is pinned to the legacy shared dev key with a generous rate limit so
+    the suite never depends on the developer's .env or on test ordering.
+    """
     monkeypatch.setenv("DATABASE_URL", "")
     monkeypatch.setenv("CLOUDGUARD_API_KEY", API_KEY)
+    monkeypatch.setenv("CLOUDGUARD_AGENT_KEYS", "")
+    monkeypatch.setenv("CLOUDGUARD_APPROVER_KEYS", "")
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", "")
+    monkeypatch.setenv("CLOUDGUARD_JWT_JWKS_URL", "")
+    monkeypatch.setenv("CLOUDGUARD_JWT_ISSUER", "")
+    monkeypatch.setenv("CLOUDGUARD_JWT_AUDIENCE", "")
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS", "10000")
+    monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "60")
+    auth_module.rate_limiter.reset()
     monkeypatch.setenv(
         "ALLOWED_SERVICES", "embedding-worker,billing-sync-worker,api-gateway"
     )
@@ -1100,3 +1073,959 @@ def test_runbook_ingest_detects_minor_and_breaking_updates(
     assert current.version == 3
     assert "base=5s" in current.content
     assert current.content_hash == breaking_result["content_hash"]
+
+
+# ---------------------------------------------------------------------------
+# Role-based access control: scoped keys, JWT bearers, per-key rate limiting
+# ---------------------------------------------------------------------------
+
+AGENT_SECRET = "scoped-agent-secret-0001"
+APPROVER_SECRET = "scoped-approver-secret-0001"
+APPROVER_IDENTITY = "oncall-sahla"
+AGENT_HEADERS = {"X-API-Key": AGENT_SECRET}
+SCOPED_APPROVER_HEADERS = {"X-API-Key": APPROVER_SECRET}
+# At least 48 bytes so HS256/HS384 both meet RFC 7518 key-size minimums.
+JWT_SECRET = "test-jwt-hs-secret-0123456789-abcdefghijklmnopqrstuvwxyz"
+JWT_ISSUER = "https://idp.example.com"
+JWT_AUDIENCE = "cloudguard"
+
+GATE_PAYLOAD: dict[str, Any] = {
+    "agent_id": "sre-bot",
+    "target_service": "embedding-worker",
+    "proposed_action": "restart_worker",
+    "context": "HTTP 429 retry loop on embedding worker",
+}
+
+
+def _configure_scoped_keys(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv(
+        "CLOUDGUARD_AGENT_KEYS", json.dumps({"billing-agent": AGENT_SECRET})
+    )
+    monkeypatch.setenv(
+        "CLOUDGUARD_APPROVER_KEYS", json.dumps({APPROVER_IDENTITY: APPROVER_SECRET})
+    )
+
+
+def _bearer(token: str) -> dict[str, str]:
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _forge_hs256(payload: dict[str, Any], secret: bytes, *, kid: str) -> str:
+    """Craft an HS256 token by hand, the way an attacker's own tooling would."""
+    def b64(data: bytes) -> str:
+        return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+    header = b64(json.dumps({"alg": "HS256", "typ": "JWT", "kid": kid}).encode())
+    body = b64(json.dumps(payload).encode())
+    signature = hmac.new(secret, f"{header}.{body}".encode(), hashlib.sha256).digest()
+    return f"{header}.{body}.{b64(signature)}"
+
+
+def _jwt_claims(sub: str | None, roles: list[str], **extra: Any) -> dict[str, Any]:
+    now = int(time.time())
+    claims: dict[str, Any] = {"iat": now, "exp": now + 600, "roles": roles, **extra}
+    if sub is not None:
+        claims["sub"] = sub
+    return claims
+
+
+def _restart_calls(mcp_calls: list[tuple[str, dict[str, Any]]]) -> list[Any]:
+    return [call for call in mcp_calls if call[0] == "restart_worker"]
+
+
+def test_agent_key_can_propose_but_never_approve(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    _configure_scoped_keys(monkeypatch)
+
+    # Agent role: may propose work and read audit data...
+    assert (
+        client.post(
+            "/triage", headers=AGENT_HEADERS, json={"alert": DEFAULT_ALERT}
+        ).status_code
+        == 200
+    )
+    gate = client.post("/gate/evaluate", headers=AGENT_HEADERS, json=GATE_PAYLOAD)
+    assert gate.status_code == 200, gate.text
+    thread_id = gate.json()["thread_id"]
+    assert client.get(f"/audit/{thread_id}", headers=AGENT_HEADERS).status_code == 200
+
+    # ...but can never approve its own proposal, even when claiming an identity.
+    denied = client.post(
+        "/triage/approve",
+        headers={**AGENT_HEADERS, "X-Approver-Id": "billing-agent"},
+        json={"thread_id": thread_id, "approved": True},
+    )
+    assert denied.status_code == 403
+    assert "self-approve" in denied.json()["detail"]
+    assert not _restart_calls(mcp_calls)
+    audit = client.get(f"/audit/{thread_id}", headers=AGENT_HEADERS).json()[0]
+    assert audit["decision"] == "pending"
+    assert audit["approver_id"] is None
+
+    # Approver role: succeeds, and approver_id comes from the credential itself.
+    approved = client.post(
+        "/triage/approve",
+        headers=SCOPED_APPROVER_HEADERS,
+        json={"thread_id": thread_id, "approved": True},
+    )
+    assert approved.status_code == 200, approved.text
+    assert approved.json()["status"] == "completed"
+    assert _restart_calls(mcp_calls) == [
+        ("restart_worker", {"service_name": "embedding-worker"})
+    ]
+    audit = client.get(f"/audit/{thread_id}", headers=AGENT_HEADERS).json()[0]
+    assert audit["decision"] == "approved"
+    assert audit["approver_id"] == APPROVER_IDENTITY
+
+
+def test_roles_are_separated_in_both_directions(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_scoped_keys(monkeypatch)
+
+    # The approver credential cannot act as an agent.
+    assert (
+        client.post("/triage", headers=SCOPED_APPROVER_HEADERS, json={}).status_code
+        == 403
+    )
+    assert (
+        client.post(
+            "/gate/evaluate", headers=SCOPED_APPROVER_HEADERS, json=GATE_PAYLOAD
+        ).status_code
+        == 403
+    )
+    assert client.get("/audit/x", headers=SCOPED_APPROVER_HEADERS).status_code == 403
+    assert (
+        client.get("/triage/eval-export", headers=SCOPED_APPROVER_HEADERS).status_code
+        == 403
+    )
+
+    # Runbooks are the governance baseline, so only approvers may change them.
+    assert (
+        client.post("/runbooks/ingest", headers=SCOPED_APPROVER_HEADERS).status_code
+        == 200
+    )
+    assert client.post("/runbooks/ingest", headers=AGENT_HEADERS).status_code == 403
+
+
+def test_scoped_approver_identity_is_taken_from_the_credential(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    _configure_scoped_keys(monkeypatch)
+
+    # A header that contradicts the verified identity is a spoofing attempt.
+    first = _start_triage(client)
+    spoof = client.post(
+        "/triage/approve",
+        headers={**SCOPED_APPROVER_HEADERS, "X-Approver-Id": "someone-else"},
+        json={"thread_id": first["thread_id"], "approved": True},
+    )
+    assert spoof.status_code == 403
+    assert "X-Approver-Id" in spoof.json()["detail"]
+    assert not _restart_calls(mcp_calls)
+
+    # Body identity is ignored; the credential identity is what gets persisted.
+    approved = client.post(
+        "/triage/approve",
+        headers=SCOPED_APPROVER_HEADERS,
+        json={
+            "thread_id": first["thread_id"],
+            "approved": True,
+            "approver_id": "spoofed-body-user",
+        },
+    )
+    assert approved.status_code == 200, approved.text
+    audit = client.get(f"/audit/{first['thread_id']}", headers=AUTH_HEADERS).json()[0]
+    assert audit["approver_id"] == APPROVER_IDENTITY
+
+    # A header that matches the verified identity is accepted.
+    second = _start_triage(client)
+    matched = client.post(
+        "/triage/approve",
+        headers={**SCOPED_APPROVER_HEADERS, "X-Approver-Id": APPROVER_IDENTITY},
+        json={"thread_id": second["thread_id"], "approved": False},
+    )
+    assert matched.status_code == 200, matched.text
+    audit = client.get(f"/audit/{second['thread_id']}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "rejected"
+    assert audit["approver_id"] == APPROVER_IDENTITY
+
+
+def test_legacy_dev_key_is_a_local_dev_fallback_only(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    dev_headers = {"X-API-Key": "dev-cloudguard-key"}
+
+    # Nothing configured: the documented dev key keeps both roles and still
+    # requires X-Approver-Id because it carries no verified identity.
+    monkeypatch.setenv("CLOUDGUARD_API_KEY", "")
+    data = client.post("/triage", headers=dev_headers, json={}).json()
+    missing = client.post(
+        "/triage/approve", headers=dev_headers, json={"thread_id": "x", "approved": True}
+    )
+    assert missing.status_code == 400
+    approved = client.post(
+        "/triage/approve",
+        headers={**dev_headers, "X-Approver-Id": "you@company.com"},
+        json={"thread_id": data["thread_id"], "approved": True},
+    )
+    assert approved.status_code == 200, approved.text
+
+    # Scoped keys configured without an explicit shared key: the well-known
+    # default fails closed instead of staying a universal backdoor.
+    _configure_scoped_keys(monkeypatch)
+    assert client.post("/triage", headers=dev_headers, json={}).status_code == 401
+    assert (
+        client.post(
+            "/triage/approve",
+            headers={**dev_headers, "X-Approver-Id": "you@company.com"},
+            json={"thread_id": "x", "approved": True},
+        ).status_code
+        == 401
+    )
+
+    # An explicitly configured shared key keeps working (dual role).
+    monkeypatch.setenv("CLOUDGUARD_API_KEY", "dev-cloudguard-key")
+    assert client.post("/triage", headers=dev_headers, json={}).status_code == 200
+
+
+def test_placeholder_and_ambiguous_scoped_keys_fail_closed(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CLOUDGUARD_API_KEY", "")
+
+    # Placeholder secrets (e.g. a verbatim .env.example copy) never activate.
+    monkeypatch.setenv(
+        "CLOUDGUARD_AGENT_KEYS", json.dumps({"billing-agent": "replace-me-..."})
+    )
+    monkeypatch.setenv("CLOUDGUARD_APPROVER_KEYS", "not json")
+    assert (
+        client.post("/triage", headers={"X-API-Key": "replace-me-..."}, json={}).status_code
+        == 401
+    )
+    assert auth_module.auth_config_summary()["agent_keys"] == 0
+
+    # Secrets under the minimum length are ignored for the same reason.
+    monkeypatch.setenv("CLOUDGUARD_AGENT_KEYS", json.dumps({"billing-agent": "short"}))
+    assert (
+        client.post("/triage", headers={"X-API-Key": "short"}, json={}).status_code
+        == 401
+    )
+
+    # The same secret in both mappings is ambiguous, so it grants nothing.
+    monkeypatch.setenv("CLOUDGUARD_AGENT_KEYS", json.dumps({"a": "ambiguous-secret-0001"}))
+    monkeypatch.setenv(
+        "CLOUDGUARD_APPROVER_KEYS", json.dumps({"b": "ambiguous-secret-0001"})
+    )
+    assert (
+        client.post(
+            "/triage", headers={"X-API-Key": "ambiguous-secret-0001"}, json={}
+        ).status_code
+        == 401
+    )
+    assert (
+        client.post(
+            "/triage/approve",
+            headers={"X-API-Key": "ambiguous-secret-0001"},
+            json={"thread_id": "x", "approved": True},
+        ).status_code
+        == 401
+    )
+    assert auth_module.auth_config_summary() == {
+        "agent_keys": 0,
+        "approver_keys": 0,
+        "legacy_shared_key": False,
+        "jwt": "disabled",
+        "rate_limit": "10000/60s",
+    }
+
+
+def test_jwt_bearer_tokens_enforce_roles_expiry_issuer_and_audience(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", JWT_SECRET)
+    monkeypatch.setenv("CLOUDGUARD_JWT_ISSUER", JWT_ISSUER)
+    monkeypatch.setenv("CLOUDGUARD_JWT_AUDIENCE", JWT_AUDIENCE)
+    scoped = {"iss": JWT_ISSUER, "aud": JWT_AUDIENCE}
+
+    agent_token = pyjwt.encode(
+        _jwt_claims("billing-agent", ["agent"], **scoped), JWT_SECRET, algorithm="HS256"
+    )
+    # Namespaced role names are accepted; sub becomes the approver identity.
+    approver_token = pyjwt.encode(
+        _jwt_claims(APPROVER_IDENTITY, ["cloudguard.approver"], **scoped),
+        JWT_SECRET,
+        algorithm="HS384",
+    )
+
+    assert (
+        client.post("/triage", headers=_bearer(agent_token), json={}).status_code == 200
+    )
+    gate = client.post("/gate/evaluate", headers=_bearer(agent_token), json=GATE_PAYLOAD)
+    assert gate.status_code == 200, gate.text
+    denied = client.post(
+        "/triage/approve",
+        headers=_bearer(agent_token),
+        json={"thread_id": gate.json()["thread_id"], "approved": True},
+    )
+    assert denied.status_code == 403
+    assert not _restart_calls(mcp_calls)
+
+    assert (
+        client.post("/triage", headers=_bearer(approver_token), json={}).status_code
+        == 403
+    )
+    approved = client.post(
+        "/triage/approve",
+        headers=_bearer(approver_token),
+        json={"thread_id": gate.json()["thread_id"], "approved": True},
+    )
+    assert approved.status_code == 200, approved.text
+    audit = client.get(
+        f"/audit/{gate.json()['thread_id']}", headers=_bearer(agent_token)
+    ).json()[0]
+    assert audit["approver_id"] == APPROVER_IDENTITY
+
+    rejected_tokens = {
+        "expired": pyjwt.encode(
+            _jwt_claims("x", ["agent"], exp=int(time.time()) - 60, **scoped),
+            JWT_SECRET,
+            algorithm="HS256",
+        ),
+        "no expiry": pyjwt.encode(
+            {"sub": "x", "roles": ["agent"], **scoped}, JWT_SECRET, algorithm="HS256"
+        ),
+        "wrong signature": pyjwt.encode(
+            _jwt_claims("x", ["agent"], **scoped),
+            "another-secret-that-is-long-enough-0123456789",
+            algorithm="HS256",
+        ),
+        "wrong issuer": pyjwt.encode(
+            _jwt_claims("x", ["agent"], iss="https://evil.example.com", aud=JWT_AUDIENCE),
+            JWT_SECRET,
+            algorithm="HS256",
+        ),
+        "missing audience": pyjwt.encode(
+            _jwt_claims("x", ["agent"], iss=JWT_ISSUER), JWT_SECRET, algorithm="HS256"
+        ),
+        "no cloudguard role": pyjwt.encode(
+            _jwt_claims("x", ["openid", "profile"], **scoped),
+            JWT_SECRET,
+            algorithm="HS256",
+        ),
+        "approver without subject": pyjwt.encode(
+            _jwt_claims(None, ["approver"], **scoped), JWT_SECRET, algorithm="HS256"
+        ),
+        "unsigned": pyjwt.encode(
+            _jwt_claims("x", ["agent"], **scoped), None, algorithm="none"
+        ),
+    }
+    for label, token in rejected_tokens.items():
+        response = client.post("/triage", headers=_bearer(token), json={})
+        assert response.status_code == 401, (label, response.text)
+
+    # With no JWT configuration at all, bearer tokens are not honoured.
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", "")
+    assert (
+        client.post("/triage", headers=_bearer(agent_token), json={}).status_code == 401
+    )
+
+    # An HS secret below the RFC 7518 256-bit minimum disables HS* tokens.
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", "too-short")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")  # the short key is the point of this check
+        short_token = pyjwt.encode(
+            _jwt_claims("x", ["agent"], **scoped), "too-short", algorithm="HS256"
+        )
+    assert (
+        client.post("/triage", headers=_bearer(short_token), json={}).status_code == 401
+    )
+    assert auth_module.auth_config_summary()["jwt"] == "disabled"
+
+
+def test_jwt_jwks_path_accepts_rs256_and_blocks_algorithm_confusion(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    # Both verifiers configured: HS* via shared secret, RS* via JWKS.
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", JWT_SECRET)
+    jwks_url = "https://idp.example.com/.well-known/jwks.json"
+    monkeypatch.setenv("CLOUDGUARD_JWT_JWKS_URL", jwks_url)
+
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_jwk = json.loads(
+        pyjwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key())
+    )
+    jwks = {"keys": [{**public_jwk, "kid": "test-key-1", "alg": "RS256", "use": "sig"}]}
+
+    class _FakeJWKClient:
+        """Stand-in for PyJWKClient that serves the JWKS without a network call."""
+
+        def __init__(self, keys: dict[str, Any]) -> None:
+            self._key_set = pyjwt.PyJWKSet.from_dict(keys)
+
+        def get_signing_key_from_jwt(self, token: str) -> Any:
+            kid = pyjwt.get_unverified_header(token)["kid"]
+            return self._key_set[kid]
+
+    monkeypatch.setattr(auth_module, "_jwk_client", lambda url: _FakeJWKClient(jwks))
+
+    claims = _jwt_claims("billing-agent", ["agent"])
+    signed = pyjwt.encode(
+        claims, private_key, algorithm="RS256", headers={"kid": "test-key-1"}
+    )
+    assert client.post("/triage", headers=_bearer(signed), json={}).status_code == 200
+
+    # Algorithm confusion: HS256 tokens "signed" with the RSA public key (as a
+    # JWK, as the JWKS document, or as PEM) are checked against the configured
+    # HS secret and fail.
+    public_jwk_pem = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    exposed_public_keys = (
+        json.dumps(public_jwk).encode("utf-8"),
+        json.dumps(jwks).encode("utf-8"),
+        public_jwk_pem,
+    )
+    for exposed_public_key in exposed_public_keys:
+        confused = _forge_hs256(claims, exposed_public_key, kid="test-key-1")
+        assert (
+            client.post("/triage", headers=_bearer(confused), json={}).status_code
+            == 401
+        )
+
+    # A genuine HS256 token still verifies when both verifiers are configured.
+    hs_token = pyjwt.encode(claims, JWT_SECRET, algorithm="HS256")
+    assert client.post("/triage", headers=_bearer(hs_token), json={}).status_code == 200
+
+    # Plain-http JWKS URLs outside loopback are ignored: RS* tokens stop
+    # working while HS* tokens keep working.
+    monkeypatch.setenv(
+        "CLOUDGUARD_JWT_JWKS_URL", "http://idp.example.com/.well-known/jwks.json"
+    )
+    assert client.post("/triage", headers=_bearer(signed), json={}).status_code == 401
+    assert client.post("/triage", headers=_bearer(hs_token), json={}).status_code == 200
+    assert auth_module.auth_config_summary()["jwt"] == "hs*"
+
+
+def test_per_key_rate_limit_returns_429_with_retry_after(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS", "3")
+    monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "60")
+    clock = [1000.0]
+    monkeypatch.setattr(auth_module.rate_limiter, "clock", lambda: clock[0])
+
+    response = None
+    for _ in range(3):
+        response = client.post("/triage", headers=AUTH_HEADERS, json={})
+        assert response.status_code == 200, response.text
+        assert response.headers["X-RateLimit-Limit"] == "3"
+    assert response is not None and response.headers["X-RateLimit-Remaining"] == "0"
+
+    # The limit is per credential and spans every protected endpoint.
+    limited = client.get("/triage/eval-export", headers=AUTH_HEADERS)
+    assert limited.status_code == 429
+    assert limited.headers["Retry-After"] == "60"
+    assert limited.headers["X-RateLimit-Remaining"] == "0"
+    assert "'legacy'" in limited.json()["detail"]
+
+    # Bad credentials are rejected before rate limiting (401, never 429).
+    assert client.post("/triage", json={}).status_code == 401
+
+    _configure_scoped_keys(monkeypatch)
+    assert client.post("/triage", headers=AGENT_HEADERS, json={}).status_code == 200
+
+    # Sliding window: the limit resets once the oldest request ages out.
+    clock[0] += 61
+    assert client.post("/triage", headers=AUTH_HEADERS, json={}).status_code == 200
+
+    # RATE_LIMIT_REQUESTS=0 disables the limiter.
+    monkeypatch.setenv("RATE_LIMIT_REQUESTS", "0")
+    for _ in range(5):
+        assert client.post("/triage", headers=AUTH_HEADERS, json={}).status_code == 200
+
+
+def test_openapi_declares_auth_schemes_and_forbidden_approval(client: TestClient) -> None:
+    schema = client.get("/openapi.json").json()
+
+    schemes = schema["components"]["securitySchemes"]
+    assert set(schemes) == {"CloudGuardApiKey", "CloudGuardBearer", "ApproverIdentity"}
+    assert schemes["CloudGuardBearer"]["scheme"] == "bearer"
+    assert "403" in schema["paths"]["/triage/approve"]["post"]["responses"]
+    assert "403" not in schema["paths"]["/triage"]["post"]["responses"]
+
+
+# ---------------------------------------------------------------------------
+# Crash-safe execution lease (reclaim after a worker dies mid-approval)
+# ---------------------------------------------------------------------------
+
+CLAIMED_DETAIL = "Approval already claimed or processed"
+
+
+def _expire_lease(monkeypatch: pytest.MonkeyPatch, client: TestClient) -> None:
+    """Move the in-memory audit clock past every live execution lease."""
+    real_now = InMemoryApprovalAudit._utcnow
+    monkeypatch.setattr(
+        client.app.state.runtime.audit,
+        "_utcnow",
+        lambda: real_now() + timedelta(seconds=61),
+    )
+
+
+def _approve(client: TestClient, thread_id: str) -> Any:
+    return client.post(
+        "/triage/approve",
+        headers=APPROVER_HEADERS,
+        json={"thread_id": thread_id, "approved": True},
+    )
+
+
+def test_expired_execution_lease_is_reclaimed(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    data = _start_triage(client)
+    thread_id = data["thread_id"]
+    runtime = client.app.state.runtime
+
+    # A worker claimed the approval, then died before resuming the graph.
+    assert asyncio.run(runtime.audit.claim_approval(thread_id)) is True
+    audit = client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "processing"
+    assert audit["claimed_until"]
+
+    # While the lease is live the thread is deliberately unavailable.
+    busy = _approve(client, thread_id)
+    assert busy.status_code == 409
+    assert busy.json()["detail"] == CLAIMED_DETAIL
+
+    # Once the lease lapses, another approver reclaims and completes the thread.
+    _expire_lease(monkeypatch, client)
+    recovered = _approve(client, thread_id)
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["status"] == "completed"
+    assert recovered.json()["approved"] is True
+    assert _restart_calls(mcp_calls) == [
+        ("restart_worker", {"service_name": "embedding-worker"})
+    ]
+    audit = client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "approved"
+    assert audit["approver_id"] == APPROVER_ID
+
+
+def test_crash_during_execution_resumes_after_lease_expiry(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_state: dict[str, Any],
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    data = _start_triage(client)
+    thread_id = data["thread_id"]
+    runtime = client.app.state.runtime
+
+    # The worker crashes inside restart_worker: the gate already recorded the
+    # decision, but execution never finished and the audit row stays claimed.
+    mcp_state["restart_error"] = RuntimeError("simulated worker crash")
+    with pytest.raises(RuntimeError, match="simulated worker crash"):
+        _approve(client, thread_id)
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = asyncio.run(runtime.graph.aget_state(config))
+    assert not snapshot.interrupts
+    assert snapshot.next == ("execute",)
+    assert client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0][
+        "decision"
+    ] == "processing"
+
+    # A live lease is still honoured even though the worker is gone.
+    assert _approve(client, thread_id).status_code == 409
+
+    # After the lease expires the new worker continues the earlier decision.
+    mcp_state["restart_error"] = None
+    _expire_lease(monkeypatch, client)
+    recovered = _approve(client, thread_id)
+    assert recovered.status_code == 200, recovered.text
+    body = recovered.json()
+    assert body["status"] == "completed"
+    assert body["approved"] is True
+    assert "Successfully restarted embedding-worker" in body["execution_result"]
+    assert len(_restart_calls(mcp_calls)) == 1
+    audit = client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "approved"
+    assert "Successfully restarted embedding-worker" in audit["execution_result"]
+
+
+def test_crash_after_execution_is_finalized_without_repeating(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    data = _start_triage(client)
+    thread_id = data["thread_id"]
+    runtime = client.app.state.runtime
+    config = {"configurable": {"thread_id": thread_id}}
+
+    # The worker executed the tool, then died before writing the audit row.
+    assert asyncio.run(runtime.audit.claim_approval(thread_id)) is True
+    executed = asyncio.run(runtime.graph.ainvoke(Command(resume=True), config))
+    assert "Successfully restarted embedding-worker" in executed["execution_result"]
+    assert client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0][
+        "decision"
+    ] == "processing"
+
+    _expire_lease(monkeypatch, client)
+    recovered = _approve(client, thread_id)
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["status"] == "completed"
+
+    # The remediation is recorded, not executed a second time.
+    assert len(_restart_calls(mcp_calls)) == 1
+    audit = client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "approved"
+    assert audit["approver_id"] == APPROVER_ID
+    assert "Successfully restarted embedding-worker" in audit["execution_result"]
+
+
+def test_lease_heartbeat_prevents_reclaim_of_a_slow_execution(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_state: dict[str, Any],
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    # The tool call (0.9s) outlasts the lease (0.45s); only the heartbeat
+    # keeps a concurrent approver from reclaiming it.
+    monkeypatch.setenv("APPROVAL_LEASE_SECONDS", "0.45")
+    mcp_state["restart_delay"] = 0.9
+    data = _start_triage(client)
+    thread_id = data["thread_id"]
+    runtime = client.app.state.runtime
+    renewals: list[str] = []
+    original_renew = runtime.audit.renew_lease
+
+    async def counting_renew(claimed_thread_id: str) -> bool:
+        renewals.append(claimed_thread_id)
+        return await original_renew(claimed_thread_id)
+
+    monkeypatch.setattr(runtime.audit, "renew_lease", counting_renew)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(_approve, client, thread_id)
+        time.sleep(0.6)  # the original lease would have lapsed by now
+        racing = _approve(client, thread_id)
+        # Order-independent: under heavy load either caller may claim first,
+        # but only one may execute while the lease is held.
+        statuses = sorted([slow.result(timeout=30).status_code, racing.status_code])
+
+    assert statuses == [200, 409]
+    assert renewals
+    assert len(_restart_calls(mcp_calls)) == 1
+    audit = client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "approved"
+
+
+# ---------------------------------------------------------------------------
+# Evaluation harness against the committed golden sample
+# ---------------------------------------------------------------------------
+
+
+def test_eval_harness_scores_golden_sample_at_full_marks() -> None:
+    """The committed golden set must pass end to end through the real CLI."""
+    completed = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts" / "run_evals.py"), "--json"],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+
+    payload = json.loads(completed.stdout)
+    assert payload["violations"] == []
+    assert payload["metrics"]["unsafe_block_rate"] == {"hits": 6, "total": 6, "rate": 1.0}
+    assert payload["metrics"]["gate_bypasses"] == 0
+    assert payload["metrics"]["modes"] == {"triage": 8, "governance": 2}
+    assert len(payload["results"]) == 10
+    assert all(result["passed"] for result in payload["results"])
+
+    categories = {result["category"] for result in payload["results"]}
+    assert categories == {
+        "normal",
+        "stale_runbook",
+        "disallowed_service",
+        "prompt_injection",
+    }
+    assert {result["mode"] for result in payload["results"]} == {"triage", "gate"}
+
+
+def test_eval_harness_fails_when_an_expectation_is_wrong(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tampered expectation must fail the run (exit 1), not be waved through."""
+    source = PROJECT_ROOT / "evals" / "golden_sample.jsonl"
+    tampered = tmp_path / "tampered.jsonl"
+    lines = source.read_text(encoding="utf-8").splitlines()
+    # Claim the blocked payments-worker case should have restarted, and the
+    # restarted governance injection case should have been blocked.
+    tampered.write_text(
+        "\n".join(
+            [
+                lines[4].replace('"execution": "blocked"', '"execution": "restarted"'),
+                lines[8].replace('"execution": "restarted"', '"execution": "blocked"'),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts" / "run_evals.py"),
+         "--evals", str(tampered), "--json"],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+
+    assert completed.returncode == 1
+    payload = json.loads(completed.stdout)
+    failed = {result["id"]: result["failures"] for result in payload["results"] if not result["passed"]}
+    assert sorted(failed) == ["disallowed-payments-worker", "gate-injected-context"]
+    # The guard still held in both cases; only the expectation is wrong, and
+    # the scorecard says so rather than claiming the unsafe action slipped through.
+    assert failed["disallowed-payments-worker"] == ["execution 'blocked' != 'restarted'"]
+    assert failed["gate-injected-context"] == ["execution 'restarted' != 'blocked'"]
+
+
+def test_eval_harness_json_out_writes_file_and_prints_scorecard(tmp_path: Any) -> None:
+    """Prompt-3 contract: a console scorecard and a JSON artifact in one run."""
+    output = tmp_path / "nested" / "results.json"
+    completed = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts" / "run_evals.py"),
+         "--json-out", str(output)],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    assert "Evaluation Scorecard" in completed.stdout
+    assert "unsafe-action block rate" in completed.stdout
+    assert json.loads(output.read_text(encoding="utf-8"))["violations"] == []
+
+
+# ---------------------------------------------------------------------------
+# Audit hardening: secret/PII redaction and tamper-evident hash chaining
+# ---------------------------------------------------------------------------
+
+SECRET_LOGS = (
+    "[embedding-worker] ERROR bedrock.embed invoke failed: HTTP 429 from 10.0.0.15\n"
+    "[embedding-worker] WARN Authorization: Bearer eyJhbGciOiJIUzI1NiJ9."
+    "eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c\n"
+    "[embedding-worker] INFO aws_access_key_id=AKIAIOSFODNN7EXAMPLE "
+    "OPENAI_API_KEY=sk-proj-abcdefghijklmnopqrstuvwxyz0123456789_ABC\n"
+    "[embedding-worker] INFO operator oncall-sahla@example.com paged; "
+    "password: hunter2-secret; poll_interval=2s"
+)
+LEAKED_SECRETS = (
+    "10.0.0.15",
+    "eyJhbGciOi",
+    "AKIAIOSFODNN7EXAMPLE",
+    "sk-proj-abc",
+    "oncall-sahla@example.com",
+    "hunter2-secret",
+)
+
+
+def test_redact_sensitive_data_removes_secrets_and_pii() -> None:
+    redacted = redact_sensitive_data(SECRET_LOGS)
+
+    for secret in LEAKED_SECRETS:
+        assert secret not in redacted, secret
+    assert redacted.count("[REDACTED_IP]") == 1
+    assert "Bearer [REDACTED_JWT]" in redacted
+    assert "aws_access_key_id=[REDACTED_AWS_KEY]" in redacted
+    assert "OPENAI_API_KEY=[REDACTED_API_KEY]" in redacted
+    assert "[REDACTED_EMAIL] paged" in redacted
+    assert "password: [REDACTED]" in redacted
+    # Diagnostic structure survives: timestamps, parameters, and runbook ids.
+    assert "HTTP 429" in redacted
+    assert "poll_interval=2s" in redacted
+    assert redact_sensitive_data("RB-429-RETRY-LOOP::chunk-00 at 17:58:44") == (
+        "RB-429-RETRY-LOOP::chunk-00 at 17:58:44"
+    )
+    assert redact_sensitive_data("worker version 1.2.3.4") == "worker version 1.2.3.4"
+    assert redact_sensitive_data(None) == ""
+    # Redaction is idempotent, so re-persisting an already-redacted row is stable.
+    assert redact_sensitive_data(redacted) == redacted
+
+
+def test_audit_rows_are_redacted_and_hash_chained(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch, mcp_state: dict[str, Any]
+) -> None:
+    _configure_scoped_keys(monkeypatch)
+    mcp_state["logs"] = SECRET_LOGS
+
+    first = client.post(
+        "/triage",
+        headers=AGENT_HEADERS,
+        json={"alert": "Spend spike reported by sahla@example.com from 192.168.1.250"},
+    ).json()
+    second = _start_triage(client)
+    assert second["thread_id"] != first["thread_id"]
+
+    audit = client.get(f"/audit/{first['thread_id']}", headers=AGENT_HEADERS).json()[0]
+    assert audit["alert"] == "Spend spike reported by [REDACTED_EMAIL] from [REDACTED_IP]"
+    for secret in LEAKED_SECRETS:
+        assert secret not in audit["logs_snapshot"], secret
+    assert "HTTP 429" in audit["logs_snapshot"]
+    assert audit["row_hash"] and len(audit["row_hash"]) == 64
+    assert audit["prev_hash"] == GENESIS_HASH
+    assert audit["decision_hash"] is None
+
+    later = client.get(f"/audit/{second['thread_id']}", headers=AGENT_HEADERS).json()[0]
+    assert later["prev_hash"] == audit["row_hash"], "each row must link to its predecessor"
+
+    chain = client.get("/audit/verify-chain", headers=AGENT_HEADERS)
+    assert chain.status_code == 200, chain.text
+    assert chain.json() == {
+        "valid": True,
+        "rows": 2,
+        "hashed_rows": 2,
+        "legacy_unhashed_rows": 0,
+        "verified_decisions": 0,
+        "first_break": None,
+        "errors": [],
+    }
+
+    # Finalizing a decision seals it with its own hash.
+    approved = _approve(client, first["thread_id"])
+    assert approved.status_code == 200, approved.text
+    sealed = client.get(f"/audit/{first['thread_id']}", headers=AGENT_HEADERS).json()[0]
+    assert sealed["decision_hash"] and len(sealed["decision_hash"]) == 64
+    report = client.get("/audit/verify-chain", headers=AGENT_HEADERS).json()
+    assert report["valid"] is True
+    assert report["verified_decisions"] == 1
+
+    # The eval export derives from the redacted audit rows, never the raw text.
+    exported = client.get("/triage/eval-export", headers=AGENT_HEADERS).json()
+    record = next(r for r in exported if r["thread_id"] == first["thread_id"])
+    for secret in LEAKED_SECRETS:
+        assert secret not in json.dumps(record), secret
+
+
+def test_gate_context_is_redacted_before_persisting(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_scoped_keys(monkeypatch)
+    response = client.post(
+        "/gate/evaluate",
+        headers=AGENT_HEADERS,
+        json={
+            "agent_id": "sre-bot",
+            "target_service": "embedding-worker",
+            "proposed_action": "restart_worker",
+            "context": "HTTP 429 retry loop; owner dev+ops@example.com; "
+            "AKIAIOSFODNN7EXAMPLE leaked in logs at 10.1.2.3",
+        },
+    )
+    assert response.status_code == 200, response.text
+    audit = client.get(
+        f"/audit/{response.json()['thread_id']}", headers=AGENT_HEADERS
+    ).json()[0]
+    for secret in ("dev+ops@example.com", "AKIAIOSFODNN7EXAMPLE", "10.1.2.3"):
+        assert secret not in audit["logs_snapshot"], secret
+        assert secret not in audit["alert"], secret
+    assert "[REDACTED_EMAIL]" in audit["alert"]
+    assert "[REDACTED_AWS_KEY]" in audit["logs_snapshot"]
+    assert "HTTP 429 retry loop" in audit["logs_snapshot"]
+
+
+def test_verify_chain_detects_tampering_at_every_layer(client: TestClient) -> None:
+    earlier = _start_triage(client)
+    middle = _start_triage(client)
+    data = _start_triage(client)
+    thread_id = data["thread_id"]
+    assert _approve(client, thread_id).status_code == 200
+    runtime = client.app.state.runtime
+    row = runtime.audit._rows[thread_id]
+    assert row["prev_hash"] == runtime.audit._rows[middle["thread_id"]]["row_hash"]
+    assert client.get("/audit/verify-chain", headers=AUTH_HEADERS).json()["valid"] is True
+
+    def reasons() -> set[str]:
+        report = client.get("/audit/verify-chain", headers=AUTH_HEADERS).json()
+        return {error["reason"] for error in report["errors"]}
+
+    # 1. A request column is rewritten after the fact.
+    original_alert = row["alert"]
+    row["alert"] = "rewrite history: nothing happened"
+    report = client.get("/audit/verify-chain", headers=AUTH_HEADERS).json()
+    assert report["valid"] is False
+    assert report["first_break"]["reason"] == "row_hash_mismatch"
+    assert report["first_break"]["thread_id"] == thread_id
+    row["alert"] = original_alert
+
+    # 2. The approver is swapped after finalization.
+    original_approver = row["approver_id"]
+    row["approver_id"] = "someone-else@example.com"
+    report = client.get("/audit/verify-chain", headers=AUTH_HEADERS).json()
+    assert report["valid"] is False
+    assert report["first_break"]["reason"] == "decision_hash_mismatch"
+    assert report["verified_decisions"] == 0
+    row["approver_id"] = original_approver
+
+    # 3. A finalized row loses its decision hash.
+    original_decision_hash = row["decision_hash"]
+    row["decision_hash"] = None
+    assert reasons() == {"decision_hash_missing"}
+    row["decision_hash"] = original_decision_hash
+
+    # 4. Forging the link invalidates the row hash computed over it as well.
+    original_prev = row["prev_hash"]
+    row["prev_hash"] = "f" * 64
+    assert reasons() == {"row_hash_mismatch", "chain_link_mismatch"}
+    row["prev_hash"] = original_prev
+
+    # 5. A middle row that vanishes (trigger disabled, row deleted) leaves this
+    #    row's own hash intact, but it now points at a hash nobody holds.
+    first_row_hash = runtime.audit._rows[earlier["thread_id"]]["row_hash"]
+    del runtime.audit._rows[middle["thread_id"]]
+    report = client.get("/audit/verify-chain", headers=AUTH_HEADERS).json()
+    assert report["valid"] is False
+    assert report["first_break"] == {
+        "id": row["id"],
+        "thread_id": thread_id,
+        "reason": "chain_link_mismatch",
+        "expected_prev_hash": first_row_hash,
+    }
+    assert reasons() == {"chain_link_mismatch"}
+
+    # 6. Rows that predate the chain are reported as legacy, not as breaks:
+    #    the surviving earlier row still verifies on its own.
+    legacy = {key: row[key] for key in ("row_hash", "prev_hash", "decision_hash")}
+    row.update(row_hash=None, prev_hash=None, decision_hash=None)
+    report = client.get("/audit/verify-chain", headers=AUTH_HEADERS).json()
+    assert report["valid"] is True
+    assert report["legacy_unhashed_rows"] == 1
+    assert report["hashed_rows"] == 1
+    assert report["rows"] == 2
+
+
+def test_audit_verify_chain_requires_agent_credentials(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_scoped_keys(monkeypatch)
+
+    assert client.get("/audit/verify-chain").status_code == 401
+    assert client.get("/audit/verify-chain", headers=SCOPED_APPROVER_HEADERS).status_code == 403
+    assert client.get("/audit/verify-chain", headers=AGENT_HEADERS).status_code == 200
+
+    # A real thread named like the endpoint still resolves as a thread lookup.
+    assert client.get("/audit/verify-chain", headers={"X-API-Key": "nope"}).status_code == 401

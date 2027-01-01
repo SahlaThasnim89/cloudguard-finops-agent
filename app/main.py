@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import hmac
 import json
 import logging
 import os
@@ -14,15 +13,20 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Request, Security
+from fastapi import Body, Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
-from fastapi.security import APIKeyHeader
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from app import slack as slack_module
 from app.agent import compute_expires_at
-from app.config import get_api_key, is_service_allowed
+from app.auth import (
+    auth_config_summary,
+    require_agent_role,
+    require_approver_role,
+    resolve_approver_id,
+)
+from app.config import get_approval_lease_seconds, is_service_allowed
 from app.ingest import load_runbook_markdown_files, parse_markdown_runbook
 from app.runtime import Runtime, create_runtime
 
@@ -30,54 +34,20 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_ALERT = "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"
 
-api_key_scheme = APIKeyHeader(
-    name="X-API-Key",
-    scheme_name="CloudGuardApiKey",
-    description="CloudGuard API key (CLOUDGUARD_API_KEY in .env).",
-    auto_error=False,
-)
-approver_id_scheme = APIKeyHeader(
-    name="X-Approver-Id",
-    scheme_name="ApproverIdentity",
-    description="Authenticated operator identity required for approval decisions.",
-    auto_error=False,
-)
-
-
-async def require_api_key(
-    x_api_key: str | None = Security(api_key_scheme),
-) -> None:
-    """Validate X-API-Key in constant time against CLOUDGUARD_API_KEY."""
-    expected = get_api_key()
-    supplied = (x_api_key or "").strip()
-    if not expected or not hmac.compare_digest(
-        supplied.encode("utf-8"), expected.encode("utf-8")
-    ):
-        raise HTTPException(
-            status_code=401,
-            detail="Invalid or missing X-API-Key header.",
-            headers={"WWW-Authenticate": "ApiKey"},
-        )
-
-
-def require_approver_id(
-    x_approver_id: str | None = Security(approver_id_scheme),
-) -> str:
-    """Require a non-empty X-Approver-Id header for approval actions."""
-    approver = (x_approver_id or "").strip()
-    if not approver:
-        raise HTTPException(
-            status_code=400,
-            detail="X-Approver-Id header is required for approval decisions.",
-        )
-    return approver
-
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Create the Postgres or in-memory runtime on startup, close it on shutdown."""
     runtime = await create_runtime()
     app.state.runtime = runtime
+    auth = auth_config_summary()
+    logger.info("Auth configuration: %s", auth)
+    if auth["legacy_shared_key"]:
+        logger.warning(
+            "The legacy shared CLOUDGUARD_API_KEY is active with BOTH agent and "
+            "approver roles. Use CLOUDGUARD_AGENT_KEYS / CLOUDGUARD_APPROVER_KEYS "
+            "in production so agents can never self-approve."
+        )
     try:
         yield
     finally:
@@ -87,7 +57,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
 app = FastAPI(
     title="CloudGuard AI",
     description="Autonomous FinOps & Cloud Incident Triage Agent API",
-    version="0.3.0",
+    version="0.4.0",
     lifespan=lifespan,
 )
 
@@ -125,8 +95,9 @@ class TriageResponse(BaseModel):
 class ApprovalRequest(BaseModel):
     """Operator decision payload to approve or reject a paused triage thread.
 
-    The approver identity is taken exclusively from the X-Approver-Id header,
-    never from the JSON body.
+    The approver identity is never taken from this body: it comes from the
+    verified approver credential (scoped key or JWT), or from the
+    X-Approver-Id header when using the legacy shared dev key.
     """
 
     thread_id: str = Field(..., min_length=1)
@@ -198,10 +169,35 @@ class AuditEntry(BaseModel):
     decision: str
     approver_id: str | None = None
     expires_at: str
+    claimed_until: str | None = None
     execution_result: str | None = None
     drift_reason: str | None = None
     created_at: str
     decided_at: str | None = None
+    prev_hash: str | None = None
+    row_hash: str | None = None
+    decision_hash: str | None = None
+
+
+class ChainBreak(BaseModel):
+    """The first divergence found while verifying the audit hash chain."""
+
+    id: int | None = None
+    thread_id: str | None = None
+    reason: str
+    expected_prev_hash: str | None = None
+
+
+class ChainVerification(BaseModel):
+    """Result of verifying the tamper-evident audit hash chain."""
+
+    valid: bool
+    rows: int
+    hashed_rows: int
+    legacy_unhashed_rows: int
+    verified_decisions: int
+    first_break: ChainBreak | None = None
+    errors: list[ChainBreak] = []
 
 
 class EvalExportRecord(BaseModel):
@@ -312,6 +308,35 @@ async def _finalize_audit(
         logger.exception("Failed to finalize audit record for thread %s", thread_id)
 
 
+_FINAL_DECISIONS = frozenset({"approved", "rejected", "expired"})
+
+
+async def _run_claimed_graph(
+    runtime: Runtime,
+    thread_id: str,
+    graph_input: Any,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Run a claimed thread to completion while keeping its execution lease alive.
+
+    The lease is renewed every third of the lease window, so a slow but healthy
+    worker is never reclaimed. A worker that crashes or is cancelled simply
+    stops renewing, and the row becomes reclaimable once the lease expires.
+    """
+    pending = asyncio.ensure_future(runtime.graph.ainvoke(graph_input, config=config))
+    heartbeat = max(0.05, get_approval_lease_seconds() / 3)
+    try:
+        while True:
+            done, _ = await asyncio.wait({pending}, timeout=heartbeat)
+            if done:
+                return pending.result()
+            await runtime.audit.renew_lease(thread_id)
+    finally:
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
 async def _process_approval_decision(
     runtime: Runtime,
     *,
@@ -322,15 +347,16 @@ async def _process_approval_decision(
     """Shared atomic approval flow for REST and Slack callers.
 
     Returns (http_status_code, body_dict). Both callers get identical atomic
-    claim, TTL expiry (410), and pre-execution drift guard (409) behavior.
+    claim, TTL expiry (410), pre-execution drift guard (409), and crash-safe
+    lease-recovery behavior.
     """
     config = {"configurable": {"thread_id": thread_id}}
     existing = await runtime.audit.get_approval(thread_id)
-    if existing is not None and existing.get("decision") != "pending":
+    if existing is not None and existing.get("decision") in _FINAL_DECISIONS:
         return 409, {"detail": "Approval already claimed or processed"}
 
     snapshot = await runtime.graph.aget_state(config)
-    if not snapshot.created_at or not snapshot.interrupts:
+    if not snapshot.created_at:
         return 404, {
             "detail": f"Thread '{thread_id}' was not found or is not awaiting approval."
         }
@@ -351,11 +377,36 @@ async def _process_approval_decision(
             "detail": f"Approval window for thread '{thread_id}' expired at {expires_at}."
         }
 
+    # A live 'processing' lease (another worker is still executing) is rejected
+    # here; an expired one from a crashed worker is reclaimed transparently.
     claimed = await runtime.audit.claim_approval(thread_id)
     if not claimed:
         return 409, {"detail": "Approval already claimed or processed"}
 
-    result = await runtime.graph.ainvoke(Command(resume=approved), config=config)
+    if snapshot.interrupts:
+        # Normal path: the approval gate is waiting for this decision.
+        result = await _run_claimed_graph(
+            runtime, thread_id, Command(resume=approved), config
+        )
+    elif snapshot.next:
+        # A previous claimant crashed after the gate accepted a decision but
+        # before execution finished. Continue that earlier decision; the
+        # current caller's ``approved`` flag no longer matters.
+        logger.warning(
+            "Thread %s: expired execution lease reclaimed; resuming mid-execution state.",
+            thread_id,
+        )
+        resumed = await _run_claimed_graph(runtime, thread_id, None, config)
+        result = {**(snapshot.values or {}), **resumed}
+    else:
+        # The tool call completed but the worker died before finalizing the
+        # audit row; record what already happened instead of executing twice.
+        logger.warning(
+            "Thread %s: expired execution lease reclaimed; finalizing an "
+            "already-executed decision.",
+            thread_id,
+        )
+        result = dict(snapshot.values or {})
     approved_result = bool(result.get("approved", False))
     execution_aborted = bool(result.get("execution_aborted", False))
     drift_reason = result.get("drift_reason")
@@ -416,7 +467,7 @@ async def health() -> HealthResponse:
 @app.post(
     "/triage",
     response_model=TriageResponse,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_agent_role)],
 )
 async def start_triage(
     request: Request,
@@ -468,7 +519,7 @@ async def start_triage(
 @app.post(
     "/gate/evaluate",
     response_model=GateEvaluateResponse,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_agent_role)],
 )
 async def gate_evaluate(
     request: Request,
@@ -534,8 +585,10 @@ async def gate_evaluate(
 @app.post(
     "/triage/approve",
     response_model=ApprovalResponse,
-    dependencies=[Depends(require_api_key)],
     responses={
+        403: {
+            "description": "Credential lacks the approver role (agents can never approve)"
+        },
         409: {
             "model": ApprovalResponse,
             "description": "Action aborted due to runbook drift or recovered service",
@@ -545,7 +598,7 @@ async def gate_evaluate(
 async def approve_triage(
     request: Request,
     payload: ApprovalRequest,
-    approver_id: str = Depends(require_approver_id),
+    approver_id: str = Depends(resolve_approver_id),
 ) -> Any:
     """Resume an interrupted thread; reject expired approvals (410) or drift (409)."""
     runtime = _runtime(request)
@@ -623,10 +676,14 @@ async def slack_interactions(request: Request) -> JSONResponse:
 @app.post(
     "/runbooks/ingest",
     response_model=RunbookIngestResponse,
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_approver_role)],
 )
 async def ingest_runbooks(request: Request) -> RunbookIngestResponse:
-    """Ingest Markdown runbooks from the request or the runbooks/ directory."""
+    """Ingest Markdown runbooks from the request or the runbooks/ directory.
+
+    Runbooks are the governance baseline an agent is checked against, so only
+    approver-role credentials may change them.
+    """
     runtime = _runtime(request)
     raw_docs: list[tuple[str | None, str]] = []
 
@@ -705,7 +762,7 @@ async def ingest_runbooks(request: Request) -> RunbookIngestResponse:
 @app.get(
     "/triage/eval-export",
     response_model=list[EvalExportRecord],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_agent_role)],
 )
 async def export_golden_evals(request: Request) -> list[EvalExportRecord]:
     """Export completed approved and rejected decisions for golden evaluation."""
@@ -715,9 +772,23 @@ async def export_golden_evals(request: Request) -> list[EvalExportRecord]:
 
 
 @app.get(
+    "/audit/verify-chain",
+    response_model=ChainVerification,
+    dependencies=[Depends(require_agent_role)],
+)
+async def verify_audit_chain(request: Request) -> ChainVerification:
+    """Verify the tamper-evident hash chain of the approval audit log.
+
+    Declared before ``/audit/{thread_id}`` so it is not captured as a thread id.
+    """
+    runtime = _runtime(request)
+    return ChainVerification(**await runtime.audit.verify_chain())
+
+
+@app.get(
     "/audit/{thread_id}",
     response_model=list[AuditEntry],
-    dependencies=[Depends(require_api_key)],
+    dependencies=[Depends(require_agent_role)],
 )
 async def get_audit_trail(thread_id: str, request: Request) -> list[AuditEntry]:
     """Return the immutable approval audit record for a triage thread."""
