@@ -28,9 +28,11 @@ import jwt as pyjwt
 import pytest
 from fastapi.testclient import TestClient
 from langgraph.types import Command
+from psycopg_pool import AsyncConnectionPool
 
 import app.agent as agent_module
 import app.auth as auth_module
+import app.db as db_module
 import app.main as main_module
 import app.mcp_server as mcp_server_module
 import app.slack as slack_module
@@ -2037,3 +2039,22 @@ def test_audit_verify_chain_requires_agent_credentials(
 
     # A real thread named like the endpoint still resolves as a thread lookup.
     assert client.get("/audit/verify-chain", headers={"X-API-Key": "nope"}).status_code == 401
+
+
+def test_connection_pool_probes_connections_before_handing_them_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A connection closed while hosted Postgres slept must never reach a request."""
+    recorded: dict[str, Any] = {}
+
+    class RecordingPool:
+        check_connection = AsyncConnectionPool.check_connection
+
+        def __init__(self, **kwargs: Any) -> None:
+            recorded.update(kwargs)
+
+    monkeypatch.setattr(db_module, "AsyncConnectionPool", RecordingPool)
+    db_module.create_pool("postgresql://user:secret@localhost:5432/cloudguard")
+
+    assert recorded["check"] is AsyncConnectionPool.check_connection
+    assert recorded["kwargs"]["autocommit"] is True

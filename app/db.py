@@ -92,6 +92,28 @@ class FastEmbedder:
         ]
 
 
+def create_pool(database_url: str) -> AsyncConnectionPool:
+    """Build the connection pool shared by the audit store and the checkpointer.
+
+    Every connection is probed before it leaves the pool. Hosted Postgres closes
+    idle connections when its compute suspends (Neon's auto-suspend does this
+    after a few quiet minutes); without the probe, the first request after such
+    a pause received a dead connection and failed with a 500.
+    """
+    return AsyncConnectionPool(
+        conninfo=database_url,
+        min_size=1,
+        max_size=5,
+        open=False,
+        kwargs={
+            "autocommit": True,
+            "prepare_threshold": 0,
+            "row_factory": dict_row,
+        },
+        check=AsyncConnectionPool.check_connection,
+    )
+
+
 class Database:
     """Async PostgreSQL/pgvector runtime for checkpoints, runbooks, and audit."""
 
@@ -110,17 +132,7 @@ class Database:
         """Open the pool, initialize the checkpointer, and set up schema/seed data."""
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 
-        pool = AsyncConnectionPool(
-            conninfo=database_url,
-            min_size=1,
-            max_size=5,
-            open=False,
-            kwargs={
-                "autocommit": True,
-                "prepare_threshold": 0,
-                "row_factory": dict_row,
-            },
-        )
+        pool = create_pool(database_url)
         await pool.open(wait=True, timeout=15)
         try:
             checkpointer = AsyncPostgresSaver(pool)
