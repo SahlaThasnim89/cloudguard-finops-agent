@@ -26,7 +26,7 @@ from app.auth import (
     require_approver_role,
     resolve_approver_id,
 )
-from app.config import is_service_allowed
+from app.config import get_approval_lease_seconds, is_service_allowed
 from app.ingest import load_runbook_markdown_files, parse_markdown_runbook
 from app.runtime import Runtime, create_runtime
 
@@ -169,6 +169,7 @@ class AuditEntry(BaseModel):
     decision: str
     approver_id: str | None = None
     expires_at: str
+    claimed_until: str | None = None
     execution_result: str | None = None
     drift_reason: str | None = None
     created_at: str
@@ -283,6 +284,35 @@ async def _finalize_audit(
         logger.exception("Failed to finalize audit record for thread %s", thread_id)
 
 
+_FINAL_DECISIONS = frozenset({"approved", "rejected", "expired"})
+
+
+async def _run_claimed_graph(
+    runtime: Runtime,
+    thread_id: str,
+    graph_input: Any,
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Run a claimed thread to completion while keeping its execution lease alive.
+
+    The lease is renewed every third of the lease window, so a slow but healthy
+    worker is never reclaimed. A worker that crashes or is cancelled simply
+    stops renewing, and the row becomes reclaimable once the lease expires.
+    """
+    pending = asyncio.ensure_future(runtime.graph.ainvoke(graph_input, config=config))
+    heartbeat = max(0.05, get_approval_lease_seconds() / 3)
+    try:
+        while True:
+            done, _ = await asyncio.wait({pending}, timeout=heartbeat)
+            if done:
+                return pending.result()
+            await runtime.audit.renew_lease(thread_id)
+    finally:
+        if not pending.done():
+            pending.cancel()
+            await asyncio.gather(pending, return_exceptions=True)
+
+
 async def _process_approval_decision(
     runtime: Runtime,
     *,
@@ -293,15 +323,16 @@ async def _process_approval_decision(
     """Shared atomic approval flow for REST and Slack callers.
 
     Returns (http_status_code, body_dict). Both callers get identical atomic
-    claim, TTL expiry (410), and pre-execution drift guard (409) behavior.
+    claim, TTL expiry (410), pre-execution drift guard (409), and crash-safe
+    lease-recovery behavior.
     """
     config = {"configurable": {"thread_id": thread_id}}
     existing = await runtime.audit.get_approval(thread_id)
-    if existing is not None and existing.get("decision") != "pending":
+    if existing is not None and existing.get("decision") in _FINAL_DECISIONS:
         return 409, {"detail": "Approval already claimed or processed"}
 
     snapshot = await runtime.graph.aget_state(config)
-    if not snapshot.created_at or not snapshot.interrupts:
+    if not snapshot.created_at:
         return 404, {
             "detail": f"Thread '{thread_id}' was not found or is not awaiting approval."
         }
@@ -322,11 +353,36 @@ async def _process_approval_decision(
             "detail": f"Approval window for thread '{thread_id}' expired at {expires_at}."
         }
 
+    # A live 'processing' lease (another worker is still executing) is rejected
+    # here; an expired one from a crashed worker is reclaimed transparently.
     claimed = await runtime.audit.claim_approval(thread_id)
     if not claimed:
         return 409, {"detail": "Approval already claimed or processed"}
 
-    result = await runtime.graph.ainvoke(Command(resume=approved), config=config)
+    if snapshot.interrupts:
+        # Normal path: the approval gate is waiting for this decision.
+        result = await _run_claimed_graph(
+            runtime, thread_id, Command(resume=approved), config
+        )
+    elif snapshot.next:
+        # A previous claimant crashed after the gate accepted a decision but
+        # before execution finished. Continue that earlier decision; the
+        # current caller's ``approved`` flag no longer matters.
+        logger.warning(
+            "Thread %s: expired execution lease reclaimed; resuming mid-execution state.",
+            thread_id,
+        )
+        resumed = await _run_claimed_graph(runtime, thread_id, None, config)
+        result = {**(snapshot.values or {}), **resumed}
+    else:
+        # The tool call completed but the worker died before finalizing the
+        # audit row; record what already happened instead of executing twice.
+        logger.warning(
+            "Thread %s: expired execution lease reclaimed; finalizing an "
+            "already-executed decision.",
+            thread_id,
+        )
+        result = dict(snapshot.values or {})
     approved_result = bool(result.get("approved", False))
     execution_aborted = bool(result.get("execution_aborted", False))
     drift_reason = result.get("drift_reason")

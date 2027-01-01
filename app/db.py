@@ -22,6 +22,7 @@ from typing import Any, Sequence
 from psycopg.rows import dict_row
 from psycopg_pool import AsyncConnectionPool
 
+from app.config import get_approval_lease_seconds
 from app.ingest import (
     IngestResult,
     ParsedRunbook,
@@ -197,6 +198,7 @@ class Database:
                         proposed_action TEXT,
                         decision TEXT NOT NULL DEFAULT 'pending'
                             CHECK (decision IN ('pending', 'processing', 'approved', 'rejected', 'expired')),
+                        claimed_until TIMESTAMPTZ,
                         approver_id TEXT,
                         expires_at TIMESTAMPTZ NOT NULL,
                         execution_result TEXT,
@@ -212,6 +214,10 @@ class Database:
                     """
                 )
                 # Additive upgrades for existing approval_audit_logs tables.
+                await cur.execute(
+                    "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
+                    "claimed_until TIMESTAMPTZ"
+                )
                 await cur.execute(
                     "ALTER TABLE approval_audit_logs ADD COLUMN IF NOT EXISTS "
                     "runbook_is_stale BOOLEAN DEFAULT FALSE"
@@ -251,6 +257,10 @@ class Database:
                         IF OLD.decision NOT IN ('pending', 'processing') THEN
                             RAISE EXCEPTION 'approval_audit_logs row is finalized and immutable';
                         END IF;
+                        -- A processing row may only move to a final decision, or stay
+                        -- in processing to renew/reclaim its execution lease. Any other
+                        -- change while processing (e.g. pre-writing the decision
+                        -- metadata) is rejected.
                         IF NEW.id IS DISTINCT FROM OLD.id
                             OR NEW.thread_id IS DISTINCT FROM OLD.thread_id
                             OR NEW.alert IS DISTINCT FROM OLD.alert
@@ -271,7 +281,13 @@ class Database:
                             OR NEW.last_verified_at IS DISTINCT FROM OLD.last_verified_at
                             OR NEW.decision = 'pending'
                             OR (OLD.decision = 'pending' AND NEW.decision NOT IN ('processing', 'approved', 'rejected', 'expired'))
-                            OR (OLD.decision = 'processing' AND NEW.decision NOT IN ('approved', 'rejected', 'expired'))
+                            OR (OLD.decision = 'processing' AND NEW.decision NOT IN ('processing', 'approved', 'rejected', 'expired'))
+                            OR (OLD.decision = 'processing' AND NEW.decision = 'processing' AND (
+                                NEW.approver_id IS DISTINCT FROM OLD.approver_id
+                                OR NEW.execution_result IS DISTINCT FROM OLD.execution_result
+                                OR NEW.drift_reason IS DISTINCT FROM OLD.drift_reason
+                                OR NEW.decided_at IS DISTINCT FROM OLD.decided_at
+                            ))
                         THEN
                             RAISE EXCEPTION 'approval_audit_logs only allows a one-time pending/processing to final decision transition';
                         END IF;
@@ -590,18 +606,43 @@ class Database:
                 return await cur.fetchone() is not None
 
     async def claim_approval(self, thread_id: str) -> bool:
-        """Atomically claim a pending approval; only one caller can win."""
+        """Atomically claim an approval under a time-boxed execution lease.
+
+        A ``pending`` row, or a ``processing`` row whose lease has expired
+        (its worker stopped mid-execution), can be claimed; exactly one
+        concurrent caller wins. The immutability trigger permits this because
+        ``processing -> processing`` only touches ``claimed_until``.
+        """
+        lease_seconds = get_approval_lease_seconds()
         async with self.pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
                     """
                     UPDATE approval_audit_logs
-                    SET decision = 'processing'
+                    SET decision = 'processing',
+                        claimed_until = now() + (%s * INTERVAL '1 second')
                     WHERE thread_id = %s
-                      AND decision = 'pending'
+                      AND (decision = 'pending'
+                           OR (decision = 'processing' AND claimed_until < now()))
                     RETURNING id
                     """,
-                    (thread_id,),
+                    (lease_seconds, thread_id),
+                )
+                return await cur.fetchone() is not None
+
+    async def renew_lease(self, thread_id: str) -> bool:
+        """Extend the execution lease of a claim that is still progressing."""
+        lease_seconds = get_approval_lease_seconds()
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(
+                    """
+                    UPDATE approval_audit_logs
+                    SET claimed_until = now() + (%s * INTERVAL '1 second')
+                    WHERE thread_id = %s AND decision = 'processing'
+                    RETURNING id
+                    """,
+                    (lease_seconds, thread_id),
                 )
                 return await cur.fetchone() is not None
 
@@ -651,7 +692,8 @@ class Database:
                            target_service, proposed_action, decision, approver_id,
                            expires_at, execution_result, created_at, decided_at,
                            runbook_is_stale, staleness_warning, runbook_version,
-                           runbook_content_hash, last_verified_at, drift_reason
+                           runbook_content_hash, last_verified_at, drift_reason,
+                           claimed_until
                     FROM approval_audit_logs
                     WHERE thread_id = %s
                     """,
@@ -661,7 +703,13 @@ class Database:
         if row is None:
             return None
         entry = dict(row)
-        for key in ("expires_at", "created_at", "decided_at", "last_verified_at"):
+        for key in (
+            "expires_at",
+            "created_at",
+            "decided_at",
+            "last_verified_at",
+            "claimed_until",
+        ):
             value = entry.get(key)
             if isinstance(value, datetime):
                 entry[key] = value.isoformat()
@@ -735,10 +783,11 @@ class InMemoryApprovalAudit:
                 "target_service": target_service,
                 "proposed_action": proposed_action,
                 "decision": "pending",
+                "claimed_until": None,
                 "approver_id": None,
                 "expires_at": expires_at,
                 "execution_result": None,
-                "created_at": datetime.now(timezone.utc).isoformat(),
+                "created_at": self._utcnow().isoformat(),
                 "decided_at": None,
                 "runbook_is_stale": bool(runbook_is_stale),
                 "staleness_warning": staleness_warning,
@@ -749,13 +798,42 @@ class InMemoryApprovalAudit:
             }
             return True
 
+    @staticmethod
+    def _utcnow() -> datetime:
+        """Current UTC time; patched in tests to expire leases deterministically."""
+        return datetime.now(timezone.utc)
+
+    def _lease_expiry(self) -> datetime:
+        return self._utcnow() + timedelta(seconds=get_approval_lease_seconds())
+
+    def _claimable(self, row: dict[str, Any]) -> bool:
+        """Mirror the SQL claim predicate: pending, or processing with an expired lease."""
+        if row["decision"] == "pending":
+            return True
+        if row["decision"] != "processing":
+            return False
+        claimed_until = row.get("claimed_until")
+        if not claimed_until:
+            return True
+        return datetime.fromisoformat(claimed_until) <= self._utcnow()
+
     async def claim_approval(self, thread_id: str) -> bool:
-        """Equivalent to the SQL atomic claim using an asyncio.Lock."""
+        """Equivalent to the SQL atomic lease claim, guarded by an asyncio.Lock."""
         async with self._lock:
             row = self._rows.get(thread_id)
-            if row is None or row["decision"] != "pending":
+            if row is None or not self._claimable(row):
                 return False
             row["decision"] = "processing"
+            row["claimed_until"] = self._lease_expiry().isoformat()
+            return True
+
+    async def renew_lease(self, thread_id: str) -> bool:
+        """Extend the lease of a processing row, mirroring the SQL renewal."""
+        async with self._lock:
+            row = self._rows.get(thread_id)
+            if row is None or row["decision"] != "processing":
+                return False
+            row["claimed_until"] = self._lease_expiry().isoformat()
             return True
 
     async def record_decision(
@@ -777,7 +855,7 @@ class InMemoryApprovalAudit:
             row["approver_id"] = approver_id
             row["execution_result"] = execution_result
             row["drift_reason"] = drift_reason
-            row["decided_at"] = datetime.now(timezone.utc).isoformat()
+            row["decided_at"] = self._utcnow().isoformat()
             return True
 
     async def get_approval(self, thread_id: str) -> dict[str, Any] | None:

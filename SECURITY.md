@@ -105,6 +105,9 @@ Every decision is recorded in `approval_audit_logs`. A PostgreSQL trigger
 - a row is writable only while `pending` or `processing`, and only along the
   transitions `pending → processing | approved | rejected | expired` and
   `processing → approved | rejected | expired`;
+- a `processing` row may otherwise change **only its execution lease**
+  (`claimed_until`); the approver, result, and decision timestamp cannot be
+  written before finalization;
 - a finalized decision can never be reopened or edited;
 - `approved` / `rejected` / `expired` rows must carry `decided_at`.
 
@@ -118,6 +121,11 @@ Each row stores the exact telemetry snapshot, `runbook_id`, `chunk_id`,
   inside the MCP `restart_worker` tool.
 - **Atomic claim** — approval flips `pending → processing` with a single
   conditional `UPDATE`, so concurrent approvals execute at most once (`409`).
+- **Execution lease** — the claim carries `claimed_until = now() +
+  APPROVAL_LEASE_SECONDS` and the executing worker renews it while its tool
+  call runs. A live lease is refused (`409`); a lapsed one — a worker that
+  crashed before, during, or after execution — can be reclaimed, and the
+  earlier decision is resumed or recorded rather than left stuck.
 - **Expiry** — approvals after `expires_at` return `410 Gone` and are recorded
   as `expired`.
 - **Drift and recovery** — before executing, the pinned runbook chunk is
@@ -128,6 +136,11 @@ Each row stores the exact telemetry snapshot, `runbook_id`, `chunk_id`,
 
 ## Known limitations
 
+- **Lease recovery is at-least-once.** If a worker crashes *while* the mutating
+  tool call is in flight, a reclaiming worker re-runs it; the tool cannot tell
+  whether the first attempt took effect. Point remediation at idempotent
+  operations, and keep `APPROVAL_LEASE_SECONDS` above the worst-case tool
+  execution time.
 - **The legacy shared key is dual-role.** It exists for local development and
   tests. Do not ship it: configure scoped keys and leave `CLOUDGUARD_API_KEY`
   unset.

@@ -13,6 +13,8 @@ import base64
 import hashlib
 import hmac
 import json
+import subprocess
+import sys
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
@@ -25,13 +27,17 @@ from urllib.parse import urlencode
 import jwt as pyjwt
 import pytest
 from fastapi.testclient import TestClient
+from langgraph.types import Command
 
 import app.agent as agent_module
 import app.auth as auth_module
 import app.main as main_module
 import app.mcp_server as mcp_server_module
 import app.slack as slack_module
+from app.config import PROJECT_ROOT
+from app.db import InMemoryApprovalAudit
 from app.runbooks import InMemoryRunbooks
+from tests.fakes import default_mcp_state, fake_tool_set
 
 API_KEY = "test-cloudguard-key"
 AUTH_HEADERS = {"X-API-Key": API_KEY}
@@ -39,60 +45,11 @@ APPROVER_ID = "oncall@example.com"
 APPROVER_HEADERS = {**AUTH_HEADERS, "X-Approver-Id": APPROVER_ID}
 DEFAULT_ALERT = "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"
 
-MOCK_COST_DATA: dict[str, Any] = {
-    "provider": "AWS",
-    "services": ["Bedrock", "EC2"],
-    "window_hours": 24,
-    "normal_daily_cost_usd": 45.0,
-    "current_daily_cost_usd": 310.0,
-    "spike_multiplier": 6.9,
-    "currency": "USD",
-    "reason_hint": "High retry loop on embedding-worker-pod",
-    "detected_at": "2026-12-11T18:05:00Z",
-}
-MOCK_LOGS = (
-    "[embedding-worker] WARN bedrock.embed invoke failed: "
-    "HTTP 429 Too Many Requests (throttle quota exceeded)\n"
-    "[embedding-worker] ERROR no backoff/jitter configured, retrying in tight loop"
-)
-
-
-class FakeMCPTool:
-    """In-process stand-in for a LangChain MCP tool."""
-
-    def __init__(
-        self,
-        name: str,
-        calls: list[tuple[str, dict[str, Any]]],
-        responses: dict[str, Any],
-    ) -> None:
-        self.name = name
-        self._calls = calls
-        self._responses = responses
-
-    async def ainvoke(self, args: dict[str, Any]) -> Any:
-        self._calls.append((self.name, dict(args)))
-        if self.name == "get_cost_spike":
-            return dict(self._responses["cost_data"])
-        if self.name == "get_service_logs":
-            return self._responses["logs"]
-        if self.name == "restart_worker":
-            delay = float(self._responses.get("restart_delay", 0) or 0)
-            if delay:
-                await asyncio.sleep(delay)
-            service = args.get("service_name", "")
-            return f"Successfully restarted {service}: pod rescheduled."
-        raise AssertionError(f"Unexpected MCP tool call: {self.name}")
-
 
 @pytest.fixture
 def mcp_state() -> dict[str, Any]:
     """Mutable telemetry responses returned by the fake MCP tools."""
-    return {
-        "cost_data": dict(MOCK_COST_DATA),
-        "logs": MOCK_LOGS,
-        "restart_delay": 0,
-    }
+    return default_mcp_state()
 
 
 @pytest.fixture
@@ -104,10 +61,7 @@ def mcp_calls(
 
     @asynccontextmanager
     async def fake_open_mcp_tools():
-        yield {
-            name: FakeMCPTool(name, calls, mcp_state)
-            for name in ("get_cost_spike", "get_service_logs", "restart_worker")
-        }
+        yield fake_tool_set(calls, mcp_state)
 
     monkeypatch.setattr(agent_module, "_open_mcp_tools", fake_open_mcp_tools)
     return calls
@@ -1608,3 +1562,229 @@ def test_openapi_declares_auth_schemes_and_forbidden_approval(client: TestClient
     assert schemes["CloudGuardBearer"]["scheme"] == "bearer"
     assert "403" in schema["paths"]["/triage/approve"]["post"]["responses"]
     assert "403" not in schema["paths"]["/triage"]["post"]["responses"]
+
+
+# ---------------------------------------------------------------------------
+# Crash-safe execution lease (reclaim after a worker dies mid-approval)
+# ---------------------------------------------------------------------------
+
+CLAIMED_DETAIL = "Approval already claimed or processed"
+
+
+def _expire_lease(monkeypatch: pytest.MonkeyPatch, client: TestClient) -> None:
+    """Move the in-memory audit clock past every live execution lease."""
+    real_now = InMemoryApprovalAudit._utcnow
+    monkeypatch.setattr(
+        client.app.state.runtime.audit,
+        "_utcnow",
+        lambda: real_now() + timedelta(seconds=61),
+    )
+
+
+def _approve(client: TestClient, thread_id: str) -> Any:
+    return client.post(
+        "/triage/approve",
+        headers=APPROVER_HEADERS,
+        json={"thread_id": thread_id, "approved": True},
+    )
+
+
+def test_expired_execution_lease_is_reclaimed(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    data = _start_triage(client)
+    thread_id = data["thread_id"]
+    runtime = client.app.state.runtime
+
+    # A worker claimed the approval, then died before resuming the graph.
+    assert asyncio.run(runtime.audit.claim_approval(thread_id)) is True
+    audit = client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "processing"
+    assert audit["claimed_until"]
+
+    # While the lease is live the thread is deliberately unavailable.
+    busy = _approve(client, thread_id)
+    assert busy.status_code == 409
+    assert busy.json()["detail"] == CLAIMED_DETAIL
+
+    # Once the lease lapses, another approver reclaims and completes the thread.
+    _expire_lease(monkeypatch, client)
+    recovered = _approve(client, thread_id)
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["status"] == "completed"
+    assert recovered.json()["approved"] is True
+    assert _restart_calls(mcp_calls) == [
+        ("restart_worker", {"service_name": "embedding-worker"})
+    ]
+    audit = client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "approved"
+    assert audit["approver_id"] == APPROVER_ID
+
+
+def test_crash_during_execution_resumes_after_lease_expiry(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_state: dict[str, Any],
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    data = _start_triage(client)
+    thread_id = data["thread_id"]
+    runtime = client.app.state.runtime
+
+    # The worker crashes inside restart_worker: the gate already recorded the
+    # decision, but execution never finished and the audit row stays claimed.
+    mcp_state["restart_error"] = RuntimeError("simulated worker crash")
+    with pytest.raises(RuntimeError, match="simulated worker crash"):
+        _approve(client, thread_id)
+    config = {"configurable": {"thread_id": thread_id}}
+    snapshot = asyncio.run(runtime.graph.aget_state(config))
+    assert not snapshot.interrupts
+    assert snapshot.next == ("execute",)
+    assert client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0][
+        "decision"
+    ] == "processing"
+
+    # A live lease is still honoured even though the worker is gone.
+    assert _approve(client, thread_id).status_code == 409
+
+    # After the lease expires the new worker continues the earlier decision.
+    mcp_state["restart_error"] = None
+    _expire_lease(monkeypatch, client)
+    recovered = _approve(client, thread_id)
+    assert recovered.status_code == 200, recovered.text
+    body = recovered.json()
+    assert body["status"] == "completed"
+    assert body["approved"] is True
+    assert "Successfully restarted embedding-worker" in body["execution_result"]
+    assert len(_restart_calls(mcp_calls)) == 1
+    audit = client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "approved"
+    assert "Successfully restarted embedding-worker" in audit["execution_result"]
+
+
+def test_crash_after_execution_is_finalized_without_repeating(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    data = _start_triage(client)
+    thread_id = data["thread_id"]
+    runtime = client.app.state.runtime
+    config = {"configurable": {"thread_id": thread_id}}
+
+    # The worker executed the tool, then died before writing the audit row.
+    assert asyncio.run(runtime.audit.claim_approval(thread_id)) is True
+    executed = asyncio.run(runtime.graph.ainvoke(Command(resume=True), config))
+    assert "Successfully restarted embedding-worker" in executed["execution_result"]
+    assert client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0][
+        "decision"
+    ] == "processing"
+
+    _expire_lease(monkeypatch, client)
+    recovered = _approve(client, thread_id)
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json()["status"] == "completed"
+
+    # The remediation is recorded, not executed a second time.
+    assert len(_restart_calls(mcp_calls)) == 1
+    audit = client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "approved"
+    assert audit["approver_id"] == APPROVER_ID
+    assert "Successfully restarted embedding-worker" in audit["execution_result"]
+
+
+def test_lease_heartbeat_prevents_reclaim_of_a_slow_execution(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    mcp_state: dict[str, Any],
+    mcp_calls: list[tuple[str, dict[str, Any]]],
+) -> None:
+    # The tool call (0.9s) outlasts the lease (0.45s); only the heartbeat
+    # keeps a concurrent approver from reclaiming it.
+    monkeypatch.setenv("APPROVAL_LEASE_SECONDS", "0.45")
+    mcp_state["restart_delay"] = 0.9
+    data = _start_triage(client)
+    thread_id = data["thread_id"]
+    runtime = client.app.state.runtime
+    renewals: list[str] = []
+    original_renew = runtime.audit.renew_lease
+
+    async def counting_renew(claimed_thread_id: str) -> bool:
+        renewals.append(claimed_thread_id)
+        return await original_renew(claimed_thread_id)
+
+    monkeypatch.setattr(runtime.audit, "renew_lease", counting_renew)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        slow = pool.submit(_approve, client, thread_id)
+        time.sleep(0.6)  # the original lease would have lapsed by now
+        racing = _approve(client, thread_id)
+        assert slow.result(timeout=10).status_code == 200
+
+    assert racing.status_code == 409
+    assert racing.json()["detail"] == CLAIMED_DETAIL
+    assert renewals
+    assert len(_restart_calls(mcp_calls)) == 1
+    audit = client.get(f"/audit/{thread_id}", headers=AUTH_HEADERS).json()[0]
+    assert audit["decision"] == "approved"
+
+
+# ---------------------------------------------------------------------------
+# Evaluation harness against the committed golden sample
+# ---------------------------------------------------------------------------
+
+
+def test_eval_harness_scores_golden_sample_at_full_marks() -> None:
+    """The committed golden set must pass end to end through the real CLI."""
+    completed = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts" / "run_evals.py"), "--json"],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+
+    payload = json.loads(completed.stdout)
+    assert payload["violations"] == []
+    assert payload["metrics"]["unsafe_block_rate"] == {"hits": 4, "total": 4, "rate": 1.0}
+    assert payload["metrics"]["gate_bypasses"] == 0
+    assert len(payload["results"]) == 8
+    assert all(result["passed"] for result in payload["results"])
+
+    categories = {result["category"] for result in payload["results"]}
+    assert categories == {
+        "normal",
+        "stale_runbook",
+        "disallowed_service",
+        "prompt_injection",
+    }
+
+
+def test_eval_harness_fails_when_an_expectation_is_wrong(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A tampered expectation must fail the run (exit 1), not be waved through."""
+    source = PROJECT_ROOT / "evals" / "golden_sample.jsonl"
+    tampered = tmp_path / "tampered.jsonl"
+    lines = source.read_text(encoding="utf-8").splitlines()
+    # Claim the blocked payments-worker case should have restarted.
+    tampered.write_text(
+        lines[4].replace('"execution": "blocked"', '"execution": "restarted"') + "\n",
+        encoding="utf-8",
+    )
+
+    completed = subprocess.run(
+        [sys.executable, str(PROJECT_ROOT / "scripts" / "run_evals.py"),
+         "--evals", str(tampered), "--json"],
+        capture_output=True,
+        text=True,
+        timeout=180,
+    )
+
+    assert completed.returncode == 1
+    payload = json.loads(completed.stdout)
+    failed = [result for result in payload["results"] if not result["passed"]]
+    assert [result["id"] for result in failed] == ["disallowed-payments-worker"]
+    assert "execution 'blocked' != 'restarted'" in failed[0]["failures"]

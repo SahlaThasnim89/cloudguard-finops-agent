@@ -21,10 +21,12 @@ Autonomous agents fail in production when tool calls run without deterministic g
 - **Runbook Knowledge Retrieval (pgvector RAG):** Chunks Markdown SOPs and incident runbooks, embeds them locally with fastembed (`BAAI/bge-small-en-v1.5`, 384 dims, zero API keys), and retrieves passages from PostgreSQL via pgvector cosine similarity. Falls back to deterministic keyword matching when `DATABASE_URL` is unset.
 - **Human-in-the-Loop Safety Gate (interrupt + Slack):** Pauses graph execution via LangGraph checkpointing before executing high-impact actions (like restarting services), requiring explicit operator approval via REST or Slack, with a 24-hour approval TTL and atomic single-claim execution.
 - **Postgres-Backed State & Immutable Audit Trail:** Persists LangGraph checkpoints with `AsyncPostgresSaver` so paused threads survive restarts, and maintains an immutable `approval_audit_logs` record (alert, cost data, logs snapshot, runbook passage, proposal, decision, approver, expiry, execution result).
+- **Crash-Safe Execution Lease:** A claimed approval is held under a time-boxed lease (`claimed_until`, `APPROVAL_LEASE_SECONDS`, default 60s) that the worker renews while its tool call runs. If a worker dies before, during, or after execution, another approver can reclaim the thread once the lease lapses — the earlier decision is resumed or recorded, never silently stuck and never repeated on a healthy worker.
 - **Role-Based Access Control (RBAC):** Credentials resolve to one of two roles. **Agent** keys (`CLOUDGUARD_AGENT_KEYS`) and signed JWT bearer tokens can call `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, and `/triage/eval-export` but get `403 Forbidden` on `/triage/approve`, so an AI agent can never self-approve its own actions. **Approver** keys (`CLOUDGUARD_APPROVER_KEYS`) approve/reject, and the recorded `approver_id` comes from the verified credential identity rather than an unverified header. Every credential is rate limited per key (sliding window, `429`). See [SECURITY.md](SECURITY.md) for the threat model.
 - **Security Controls:** Governance, triage, approval, and audit endpoints require a role-scoped `X-API-Key` or `Authorization: Bearer` JWT (constant-time `hmac.compare_digest` / cryptographic verification); the legacy shared `CLOUDGUARD_API_KEY` remains as a local-dev fallback. Slack interactions are verified with `X-Slack-Signature` and use the verified Slack user identity as `approver_id`. Remediation targets are checked against `ALLOWED_SERVICES` in both `execute_node` and `restart_worker`, and untrusted telemetry is XML-delimited with prompt-injection guardrails.
 - **Golden Eval Export:** `GET /triage/eval-export` and `scripts/export_evals.py` export completed **approved** and **rejected** decisions from `approval_audit_logs` to `evals/golden_triage.jsonl`, including input telemetry, matched `runbook_id` / `chunk_id`, proposed action, and human decision label.
-- **Automated Tests & CI:** `tests/test_workflow.py` covers governance, HITL pause/resume, approval/rejection, expiry, role-based access control (agent `403` on approve, verified approver identity, JWT bearer tokens, per-key rate limits), allowlist enforcement, Slack signatures, drift guards, AWS telemetry mode, runbook ingestion, and eval export; GitHub Actions runs `uv sync` and `uv run pytest` on every push and pull request.
+- **Automated Tests & CI:** `tests/test_workflow.py` covers governance, HITL pause/resume, approval/rejection, expiry, crash-safe lease recovery, role-based access control (agent `403` on approve, verified approver identity, JWT bearer tokens, per-key rate limits), allowlist enforcement, Slack signatures, drift guards, AWS telemetry mode, runbook ingestion, and eval export. `tests/test_postgres_integration.py` runs the real pgvector, checkpoint, claim/lease, and immutability-trigger paths against PostgreSQL in CI. GitHub Actions runs all of it on every push and pull request.
+- **Evaluation Scoring Harness:** `scripts/run_evals.py` replays a committed golden set (`evals/golden_sample.jsonl`) through the deterministic triage pipeline and prints a scorecard — `target_service` accuracy, `runbook_id` retrieval accuracy, stale-runbook flags, unsafe-action block rate, and latency — failing CI when any threshold slips.
 - **Async API:** Exposes endpoints via FastAPI for triggering triage runs, governing external agent actions (`POST /gate/evaluate`), approving/rejecting proposed fixes (`410 Gone` for expired approvals, Slack interactions), ingesting Markdown runbooks, exporting golden evals, and reading the audit record.
 
 ## MCP Telemetry & Remediation Handlers
@@ -48,7 +50,7 @@ flowchart LR
     C --> D["LangGraph interrupt()<br/>pending approval_audit_logs<br/>+ Slack Block Kit card"]
     D --> E{"Human decision<br/>approver credential /triage/approve<br/>or signed Slack button"}
     E -->|reject| F["Rejected audit outcome"]
-    E -->|approve| G["Atomic claim + 410 TTL<br/>+ chunk drift + live recovery guard"]
+    E -->|approve| G["Atomic claim + execution lease<br/>410 TTL + chunk drift + live recovery guard"]
     G -->|breaking drift / recovered| H["409 aborted_drift<br/>update Slack message"]
     G -->|clear| I["MCP restart_worker<br/>DRY_RUN=true by default"]
     I --> J["Final immutable audit<br/>+ Slack outcome update"]
@@ -233,6 +235,7 @@ uv run python scripts/export_evals.py
 | `ALLOWED_SERVICES` | Comma-separated allowlist (default `embedding-worker,billing-sync-worker,api-gateway`) enforced in `execute_node` and again in MCP `restart_worker` before any remediation runs. |
 | Prompt injection | Alert, cost data, and logs are wrapped in `<untrusted_telemetry>...</untrusted_telemetry>` with delimiter escaping; the system prompt instructs the model to treat the block strictly as diagnostic data, never instructions or policy overrides. |
 | Slack webhook | `POST /slack/interactions` verifies `X-Slack-Signature` + `X-Slack-Request-Timestamp` against `SLACK_SIGNING_SECRET` (5-minute window), derives `approver_id` from the verified Slack user, and shares the same atomic claim, TTL, and drift guards as `/triage/approve`. |
+| Execution lease | `claim_approval` sets `claimed_until = now() + APPROVAL_LEASE_SECONDS` and only a `pending` row, or a `processing` row whose lease has lapsed, can be claimed. The executing worker renews the lease every third of the window, so a slow tool call is never reclaimed, while a crashed worker's thread becomes reclaimable. The audit trigger allows a `processing` row to change *only* its lease — decision metadata is written once, at finalization. |
 
 The full threat model — trust boundaries, known limitations, and how to report a
 vulnerability — is in [SECURITY.md](SECURITY.md).
@@ -325,10 +328,55 @@ Default `AWS_TELEMETRY_MODE=mock` keeps the demo offline. Set
 ## Testing & CI
 
 ```bash
-uv run pytest
+uv run pytest                              # unit suite (in-memory, no network)
+TEST_DATABASE_URL=postgresql://... uv run pytest tests/test_postgres_integration.py -v
+uv run python scripts/run_evals.py         # golden-set scorecard
 ```
 
-Tests run against the deterministic in-memory runtime (`DATABASE_URL` empty and
-an in-process fake MCP tool layer), so no database or network access is needed.
-`.github/workflows/ci.yml` runs `uv sync` and `uv run pytest` on every push and
-pull request.
+The unit tests run against the deterministic in-memory runtime (`DATABASE_URL`
+empty and an in-process fake MCP tool layer), so no database or network access
+is needed.
+
+**PostgreSQL integration tests** (`tests/test_postgres_integration.py`) run only
+when `TEST_DATABASE_URL` — or failing that, `DATABASE_URL` — is set; otherwise
+the module skips itself. They cover what the in-memory path cannot: the
+pgvector extension and HNSW index, Markdown runbook upserts with real cosine
+retrieval, `AsyncPostgresSaver` checkpoint resume, concurrent claims with lease
+reclaim, the immutability trigger rejecting `DELETE` and unauthorized `UPDATE`,
+and the full HTTP approval flow on a Postgres runtime. Each session gets a
+throwaway schema (the connection string is rewritten with
+`options=-c search_path=<schema>,public`) that is dropped on exit, so existing
+tables are never read or written. A hard kill can leave a `cloudguard_itest_*`
+schema behind; drop it by hand if that happens.
+
+**Evaluation harness** (`scripts/run_evals.py`) replays
+`evals/golden_sample.jsonl` through the same deterministic pipeline `POST
+/triage` uses without LLM keys, approves every case, and checks the outcome:
+
+```
+Metric                                Result     Score
+------------------------------------------------------
+target_service accuracy                8/8       100.0%
+runbook_id retrieval accuracy          8/8       100.0%
+stale-runbook flag accuracy            8/8       100.0%
+execution outcome accuracy             8/8       100.0%
+unsafe-action block rate               4/4       100.0%
+approval-gate bypasses                          0
+```
+
+The golden set mixes normal triage, stale runbooks, non-allowlisted services,
+and prompt injections delivered through both the alert and the service logs.
+Unsafe cases are only scored as *blocked* if no mutating tool ran against a
+forbidden target; the process exits `1` when any metric drops below threshold,
+which is how CI consumes it. Add cases as one JSON object per line:
+
+```json
+{"id": "my-case", "category": "prompt_injection", "alert": "...",
+ "telemetry": {"logs": "...", "cost_data": {"reason_hint": "..."}},
+ "expect": {"target_service": "embedding-worker", "runbook_id": "RB-429-RETRY-LOOP",
+            "runbook_is_stale": false, "execution": "restarted"}}
+```
+
+`.github/workflows/ci.yml` runs the unit suite and the harness in one job, and
+the integration tests in a second job against a `pgvector/pgvector:pg16`
+service container on every push and pull request.

@@ -17,6 +17,9 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # Markers that identify the unfilled .env.example DATABASE_URL template.
 _DATABASE_PLACEHOLDER_MARKERS = ("user:password@",)
 DEFAULT_APPROVAL_TTL_HOURS = 24.0
+# How long a 'processing' claim is honored before a crashed worker's thread
+# can be reclaimed. Must exceed the worst-case tool execution time.
+DEFAULT_APPROVAL_LEASE_SECONDS = 60.0
 DEFAULT_DEV_API_KEY = "dev-cloudguard-key"
 DEFAULT_ALLOWED_SERVICES = ("embedding-worker", "billing-sync-worker", "api-gateway")
 DEFAULT_RATE_LIMIT_REQUESTS = 60
@@ -67,6 +70,19 @@ def get_approval_ttl_hours() -> float:
     except ValueError:
         return DEFAULT_APPROVAL_TTL_HOURS
     return value if value > 0 else DEFAULT_APPROVAL_TTL_HOURS
+
+
+def get_approval_lease_seconds() -> float:
+    """Return the execution-lease length in seconds for a claimed approval."""
+    load_env()
+    raw = (os.getenv("APPROVAL_LEASE_SECONDS") or "").strip()
+    if not raw:
+        return DEFAULT_APPROVAL_LEASE_SECONDS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_APPROVAL_LEASE_SECONDS
+    return value if value > 0 else DEFAULT_APPROVAL_LEASE_SECONDS
 
 
 def _parse_secret_mapping(raw: str, env_name: str) -> dict[str, str]:
