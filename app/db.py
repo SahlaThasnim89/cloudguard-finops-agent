@@ -65,6 +65,35 @@ EVAL_RECORD_KEYS = (
     "decided_at",
 )
 
+# Columns of ``approval_audit_logs`` returned by the audit read endpoints.
+AUDIT_ENTRY_COLUMNS = (
+    "id, thread_id, alert, cost_data, logs_snapshot, "
+    "runbook_id, chunk_id, runbook_passage, root_cause, "
+    "target_service, proposed_action, decision, approver_id, "
+    "expires_at, execution_result, created_at, decided_at, "
+    "runbook_is_stale, staleness_warning, runbook_version, "
+    "runbook_content_hash, last_verified_at, drift_reason, "
+    "claimed_until, prev_hash, row_hash, decision_hash"
+)
+
+_AUDIT_TIMESTAMPS = (
+    "expires_at",
+    "created_at",
+    "decided_at",
+    "last_verified_at",
+    "claimed_until",
+)
+
+
+def _audit_entry(row: Any) -> dict[str, Any]:
+    """Convert one audit row into the JSON shape shared by the audit endpoints."""
+    entry = dict(row)
+    for key in _AUDIT_TIMESTAMPS:
+        value = entry.get(key)
+        if isinstance(value, datetime):
+            entry[key] = value.isoformat()
+    return entry
+
 
 def _vector_literal(vector: Sequence[float]) -> str:
     """Format an embedding as a pgvector text literal for casting to ::vector."""
@@ -807,34 +836,29 @@ class Database:
         async with self.pool.connection() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    """
-                    SELECT id, thread_id, alert, cost_data, logs_snapshot,
-                           runbook_id, chunk_id, runbook_passage, root_cause,
-                           target_service, proposed_action, decision, approver_id,
-                           expires_at, execution_result, created_at, decided_at,
-                           runbook_is_stale, staleness_warning, runbook_version,
-                           runbook_content_hash, last_verified_at, drift_reason,
-                           claimed_until, prev_hash, row_hash, decision_hash
-                    FROM approval_audit_logs
-                    WHERE thread_id = %s
-                    """,
+                    f"SELECT {AUDIT_ENTRY_COLUMNS} FROM approval_audit_logs "
+                    "WHERE thread_id = %s",
                     (thread_id,),
                 )
                 row = await cur.fetchone()
-        if row is None:
-            return None
-        entry = dict(row)
-        for key in (
-            "expires_at",
-            "created_at",
-            "decided_at",
-            "last_verified_at",
-            "claimed_until",
-        ):
-            value = entry.get(key)
-            if isinstance(value, datetime):
-                entry[key] = value.isoformat()
-        return entry
+        return _audit_entry(row) if row is not None else None
+
+    async def list_approvals(
+        self, decision: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List audit records newest first, optionally filtered by decision."""
+        query = f"SELECT {AUDIT_ENTRY_COLUMNS} FROM approval_audit_logs"
+        params: list[Any] = []
+        if decision:
+            query += " WHERE decision = %s"
+            params.append(decision)
+        query += " ORDER BY id DESC LIMIT %s"
+        params.append(limit)
+        async with self.pool.connection() as conn:
+            async with conn.cursor() as cur:
+                await cur.execute(query, params)
+                rows = await cur.fetchall()
+        return [_audit_entry(row) for row in rows]
 
     async def chain_rows(self) -> list[dict[str, Any]]:
         """Load the hashed columns of every audit row in insertion order."""
@@ -1009,6 +1033,15 @@ class InMemoryApprovalAudit:
     async def get_approval(self, thread_id: str) -> dict[str, Any] | None:
         row = self._rows.get(thread_id)
         return dict(row) if row is not None else None
+
+    async def list_approvals(
+        self, decision: str | None = None, limit: int = 50
+    ) -> list[dict[str, Any]]:
+        """List audit records newest first, mirroring the SQL ordering."""
+        rows = sorted(self._rows.values(), key=lambda row: row["id"], reverse=True)
+        if decision:
+            rows = [row for row in rows if row["decision"] == decision]
+        return [dict(row) for row in rows[:limit]]
 
     async def list_eval_records(self) -> list[dict[str, Any]]:
         records: list[dict[str, Any]] = []

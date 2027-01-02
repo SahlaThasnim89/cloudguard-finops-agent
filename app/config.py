@@ -28,7 +28,13 @@ DEFAULT_RATE_LIMIT_WINDOW_SECONDS = 60.0
 MIN_JWT_SECRET_BYTES = 32
 # Minimum length for scoped agent/approver API key secrets.
 MIN_SCOPED_SECRET_BYTES = 16
-# Plain-http JWKS URLs are tolerated on loopback only (local IdP containers).
+# Roles granted to a user who signs in through OpenID Connect, unless the
+# token names roles itself.
+DEFAULT_OIDC_ROLES = ("approver",)
+DEFAULT_SESSION_HOURS = 8.0
+_OIDC_PROMPTS = frozenset({"login", "consent"})
+# Plain-http JWKS and identity-provider URLs are tolerated on loopback only
+# (local IdP containers); everything else must use https.
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 _warned_jwt_secret = ""
 
@@ -36,6 +42,19 @@ _warned_jwt_secret = ""
 def load_env() -> None:
     """Load ``.env`` from the project root into ``os.environ``."""
     load_dotenv(PROJECT_ROOT / ".env")
+
+
+def is_loopback_host(host: str | None) -> bool:
+    """Return True for the local-machine host names (localhost and loopback addresses)."""
+    return (host or "").strip().lower() in _LOOPBACK_HOSTS
+
+
+def is_trusted_http_url(url: str | None) -> bool:
+    """Return True for https URLs, or plain http on loopback (local providers only)."""
+    parsed = urlparse((url or "").strip())
+    return parsed.scheme == "https" or (
+        parsed.scheme == "http" and is_loopback_host(parsed.hostname)
+    )
 
 
 def is_valid_api_key(value: str | None) -> bool:
@@ -179,12 +198,7 @@ def get_jwt_jwks_url() -> str:
     """Return the JWKS URL for asymmetric JWTs (https, or http on loopback)."""
     load_env()
     url = (os.getenv("CLOUDGUARD_JWT_JWKS_URL") or "").strip()
-    parsed = urlparse(url)
-    if parsed.scheme == "https" or (
-        parsed.scheme == "http" and (parsed.hostname or "").lower() in _LOOPBACK_HOSTS
-    ):
-        return url
-    return ""
+    return url if is_trusted_http_url(url) else ""
 
 
 def get_jwt_issuer() -> str:
@@ -242,3 +256,99 @@ def is_service_allowed(service_name: str | None) -> bool:
     if not service_name:
         return False
     return service_name.strip().lower() in get_allowed_services()
+
+
+def get_public_base_url() -> str:
+    """Return the address browsers use for this deployment, without a trailing slash.
+
+    ``CLOUDGUARD_BASE_URL`` must be set on any public deployment that enables
+    user sign-in (for example ``https://cloudguard.example.com``): it decides
+    the sign-in redirect and the origin accepted for session requests. When it
+    is unset, both are derived from the request, which is accepted on loopback
+    only so a forged Host header cannot redirect a sign-in elsewhere.
+    """
+    load_env()
+    return (os.getenv("CLOUDGUARD_BASE_URL") or "").strip().rstrip("/")
+
+
+def get_oidc_settings() -> dict[str, str]:
+    """Return OpenID Connect sign-in settings, or ``{}`` when sign-in is off.
+
+    All of ``CLOUDGUARD_OIDC_ISSUER``, ``CLOUDGUARD_OIDC_CLIENT_ID`` and
+    ``CLOUDGUARD_OIDC_CLIENT_SECRET`` are required; a partial configuration
+    disables sign-in and logs why, instead of half-working.
+    """
+    load_env()
+    issuer = (os.getenv("CLOUDGUARD_OIDC_ISSUER") or "").strip()
+    client_id = (os.getenv("CLOUDGUARD_OIDC_CLIENT_ID") or "").strip()
+    client_secret = (os.getenv("CLOUDGUARD_OIDC_CLIENT_SECRET") or "").strip()
+    if not (issuer or client_id or client_secret):
+        return {}
+    if not (issuer and client_id and client_secret):
+        logger.warning(
+            "User sign-in is disabled: CLOUDGUARD_OIDC_ISSUER, "
+            "CLOUDGUARD_OIDC_CLIENT_ID and CLOUDGUARD_OIDC_CLIENT_SECRET must "
+            "all be set together."
+        )
+        return {}
+    if not is_valid_api_key(client_secret) or "..." in issuer:
+        logger.warning("User sign-in is disabled: the OIDC settings are placeholders.")
+        return {}
+    if not is_trusted_http_url(issuer):
+        logger.warning(
+            "User sign-in is disabled: CLOUDGUARD_OIDC_ISSUER must be an https URL."
+        )
+        return {}
+    return {
+        "issuer": issuer if issuer.endswith("/") else issuer + "/",
+        "client_id": client_id,
+        "client_secret": client_secret,
+    }
+
+
+def get_oidc_default_roles() -> frozenset[str]:
+    """Return the roles a signed-in user holds when the token names none.
+
+    ``CLOUDGUARD_OIDC_ROLES`` is a comma-separated list of ``agent`` and/or
+    ``approver``; the default keeps people to approvals, so a user cannot
+    create work and then approve it. Unknown names are ignored.
+    """
+    load_env()
+    raw = (os.getenv("CLOUDGUARD_OIDC_ROLES") or "").strip()
+    names = frozenset(
+        part.strip().lower().rsplit(".", 1)[-1]
+        for part in raw.split(",")
+        if part.strip()
+    ) & set(DEFAULT_OIDC_ROLES + ("agent",))
+    return names or frozenset(DEFAULT_OIDC_ROLES)
+
+
+def get_session_hours() -> float:
+    """Return how long a browser sign-in lasts, in hours (capped by the token's own expiry)."""
+    load_env()
+    raw = (os.getenv("CLOUDGUARD_SESSION_HOURS") or "").strip()
+    if not raw:
+        return DEFAULT_SESSION_HOURS
+    try:
+        value = float(raw)
+    except ValueError:
+        return DEFAULT_SESSION_HOURS
+    return value if value > 0 else DEFAULT_SESSION_HOURS
+
+
+def get_oidc_prompt() -> str:
+    """Return the ``prompt`` value sent on sign-in.
+
+    Unset, the value is ``login``: the provider asks for credentials on every
+    sign-in, so signing out of the dashboard really means signing in again even
+    when the provider still remembers the user. Set ``CLOUDGUARD_OIDC_PROMPT=``
+    (empty) or ``none`` to allow silent single sign-on and ``consent`` to ask
+    for consent each time.
+    """
+    load_env()
+    if "CLOUDGUARD_OIDC_PROMPT" not in os.environ:
+        return "login"
+    raw = (os.getenv("CLOUDGUARD_OIDC_PROMPT") or "").strip().lower()
+    if not raw or raw == "none":
+        return ""
+    return raw if raw in _OIDC_PROMPTS else "login"

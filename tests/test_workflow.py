@@ -22,7 +22,7 @@ from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable
-from urllib.parse import urlencode
+from urllib.parse import parse_qs, urlencode, urlsplit
 
 import jwt as pyjwt
 import pytest
@@ -35,6 +35,7 @@ import app.auth as auth_module
 import app.db as db_module
 import app.main as main_module
 import app.mcp_server as mcp_server_module
+import app.oidc as oidc_module
 import app.slack as slack_module
 from app.config import PROJECT_ROOT
 from app.audit_chain import GENESIS_HASH
@@ -89,9 +90,19 @@ def client(
     monkeypatch.setenv("CLOUDGUARD_JWT_JWKS_URL", "")
     monkeypatch.setenv("CLOUDGUARD_JWT_ISSUER", "")
     monkeypatch.setenv("CLOUDGUARD_JWT_AUDIENCE", "")
+    monkeypatch.setenv("CLOUDGUARD_OIDC_ISSUER", "")
+    monkeypatch.setenv("CLOUDGUARD_OIDC_CLIENT_ID", "")
+    monkeypatch.setenv("CLOUDGUARD_OIDC_CLIENT_SECRET", "")
+    monkeypatch.setenv("CLOUDGUARD_OIDC_ROLES", "")
+    # The production default: ask the provider for credentials on every sign-in.
+    monkeypatch.setenv("CLOUDGUARD_OIDC_PROMPT", "login")
+    monkeypatch.setenv("CLOUDGUARD_BASE_URL", "")
+    monkeypatch.setenv("CLOUDGUARD_SESSION_HOURS", "")
     monkeypatch.setenv("RATE_LIMIT_REQUESTS", "10000")
     monkeypatch.setenv("RATE_LIMIT_WINDOW_SECONDS", "60")
     auth_module.rate_limiter.reset()
+    auth_module.sessions.clear()
+    oidc_module._discovery.clear()
     monkeypatch.setenv(
         "ALLOWED_SERVICES", "embedding-worker,billing-sync-worker,api-gateway"
     )
@@ -100,7 +111,8 @@ def client(
     monkeypatch.setenv("SLACK_SIGNING_SECRET", "")
     monkeypatch.setenv("AWS_TELEMETRY_MODE", "mock")
     monkeypatch.setenv("DRY_RUN", "true")
-    with TestClient(main_module.app) as test_client:
+    # https so Secure cookies (sign-in state and session) are sent like a browser would.
+    with TestClient(main_module.app, base_url="https://testserver") as test_client:
         yield test_client
 
 
@@ -434,12 +446,43 @@ def test_api_key_and_approver_headers_are_enforced(client: TestClient) -> None:
     assert "X-Approver-Id" in response.json()["detail"]
 
 
-def test_root_redirects_visitors_to_the_api_docs(client: TestClient) -> None:
-    """A browser visit to '/' lands on Swagger UI."""
-    response = client.get("/", follow_redirects=False)
-    assert response.status_code == 307
-    assert response.headers["location"] == "/docs"
-    assert client.get("/", follow_redirects=True).status_code == 200
+def test_root_serves_the_product_landing_page(client: TestClient) -> None:
+    """'/' introduces the product and points visitors at sign-in without exposing data."""
+    response = client.get("/")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    policy = response.headers["content-security-policy"]
+    assert "script-src 'self'" in policy and "img-src 'self'" in policy
+    assert "frame-ancestors 'none'" in policy
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-frame-options"] == "DENY"
+    body = response.text
+    # Product intro, how it works, and the ways in.
+    assert "Approval &amp; runbook-governance gateway for AI agents" in body
+    assert "How it works" in body
+    assert "Everything a high-risk action needs to be trusted." in body
+    assert 'href="/dashboard"' in body and "Open the dashboard" in body
+    assert 'href="/login"' in body and "Sign in" in body
+    assert 'href="/docs"' in body
+    assert "/static/dashboard-preview.png" in body
+    # Nothing secret is embedded in the page.
+    assert "dev-cloudguard-key" not in body
+    assert API_KEY not in body
+    # Without OpenID Connect there is no account registration to offer.
+    assert "/auth/login?intent=register" not in body
+    assert "<!--register-" not in body
+
+    assert client.get("/static/home.css").status_code == 200
+    assert client.get("/static/home.js").status_code == 200
+    assert client.get("/static/dashboard-preview.png").status_code == 200
+
+
+def test_login_alias_sends_visitors_to_the_dashboard(client: TestClient) -> None:
+    """/login is a friendly sign-in address; the dashboard shows sign-in when there is no session."""
+    response = client.get("/login", follow_redirects=False)
+    assert response.status_code in (302, 307)
+    assert response.headers["location"] == "/dashboard"
+    assert client.get("/login", follow_redirects=True).status_code == 200
 
 
 def test_unapproved_service_is_blocked_by_allowlist(
@@ -1351,6 +1394,7 @@ def test_placeholder_and_ambiguous_scoped_keys_fail_closed(
         "approver_keys": 0,
         "legacy_shared_key": False,
         "jwt": "disabled",
+        "user_sign_in": "disabled",
         "rate_limit": "10000/60s",
     }
 
@@ -2028,13 +2072,14 @@ def test_verify_chain_detects_tampering_at_every_layer(client: TestClient) -> No
     assert report["rows"] == 2
 
 
-def test_audit_verify_chain_requires_agent_credentials(
+def test_audit_verify_chain_is_readable_by_both_roles(
     client: TestClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Reading the chain verdict: agent keys keep access, approvers can now read it too."""
     _configure_scoped_keys(monkeypatch)
 
     assert client.get("/audit/verify-chain").status_code == 401
-    assert client.get("/audit/verify-chain", headers=SCOPED_APPROVER_HEADERS).status_code == 403
+    assert client.get("/audit/verify-chain", headers=SCOPED_APPROVER_HEADERS).status_code == 200
     assert client.get("/audit/verify-chain", headers=AGENT_HEADERS).status_code == 200
 
     # A real thread named like the endpoint still resolves as a thread lookup.
@@ -2058,3 +2103,644 @@ def test_connection_pool_probes_connections_before_handing_them_out(
 
     assert recorded["check"] is AsyncConnectionPool.check_connection
     assert recorded["kwargs"]["autocommit"] is True
+
+
+def test_dashboard_page_is_served_as_a_static_shell(client: TestClient) -> None:
+    """The page needs no credential and embeds no key; its data endpoints do."""
+    response = client.get("/dashboard")
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    policy = response.headers["content-security-policy"]
+    assert "script-src 'self'" in policy and "frame-ancestors 'none'" in policy
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["x-frame-options"] == "DENY"
+    assert "dev-cloudguard-key" not in response.text
+    assert API_KEY not in response.text
+
+    # The assets load, and the page is not reachable without its headers.
+    assert client.get("/static/dashboard.js").status_code == 200
+    assert client.get("/static/dashboard.css").status_code == 200
+    assert client.get("/static/dashboard.html").status_code == 404
+
+
+def test_whoami_reports_roles_and_identity_of_the_credential(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Any valid credential can learn what it is; nothing secret is returned."""
+    _configure_scoped_keys(monkeypatch)
+    assert client.get("/whoami").status_code == 401
+    assert client.get("/whoami", headers={"X-API-Key": "nope"}).status_code == 401
+
+    agent = client.get("/whoami", headers=AGENT_HEADERS)
+    assert agent.status_code == 200
+    assert agent.json() == {
+        "key_id": "agent:billing-agent",
+        "roles": ["agent"],
+        "kind": "api_key",
+    }
+    assert client.get("/whoami", headers=SCOPED_APPROVER_HEADERS).json() == {
+        "key_id": f"approver:{APPROVER_IDENTITY}",
+        "roles": ["approver"],
+        "kind": "api_key",
+    }
+
+    # A bearer token reports its subject, and the legacy dev key both roles.
+    secret = "unit-test-hs256-secret-that-is-long-enough"
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", secret)
+    token = pyjwt.encode(
+        {"sub": "oncall-sahla", "roles": ["approver"], "exp": int(time.time()) + 600},
+        secret,
+        algorithm="HS256",
+    )
+    assert client.get("/whoami", headers=_bearer(token)).json() == {
+        "key_id": "oncall-sahla",
+        "roles": ["approver"],
+        "kind": "jwt",
+    }
+    monkeypatch.setenv("CLOUDGUARD_AGENT_KEYS", "")
+    monkeypatch.setenv("CLOUDGUARD_APPROVER_KEYS", "")
+    assert client.get("/whoami", headers=AUTH_HEADERS).json() == {
+        "key_id": "legacy",
+        "roles": ["agent", "approver"],
+        "kind": "dev_key",
+    }
+    # The response never carries the secret itself.
+    assert AGENT_SECRET not in agent.text and APPROVER_SECRET not in agent.text
+
+
+def test_approvals_lists_audit_records_for_reader_credentials(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The dashboard's list endpoint reads for either role, newest first."""
+    _configure_scoped_keys(monkeypatch)
+    assert client.get("/approvals").status_code == 401
+    assert client.get("/approvals", headers=SCOPED_APPROVER_HEADERS).status_code == 200
+    assert client.get("/approvals", headers=AGENT_HEADERS).json() == []
+    assert client.get("/approvals?decision=bogus", headers=AGENT_HEADERS).status_code == 422
+
+    started = client.post("/triage", headers=AGENT_HEADERS, json={"alert": DEFAULT_ALERT})
+    assert started.status_code == 200
+    thread_id = started.json()["thread_id"]
+    listed = client.get("/approvals", headers=AGENT_HEADERS).json()
+    assert [row["thread_id"] for row in listed] == [thread_id]
+    row = listed[0]
+    assert row["decision"] == "pending"
+    assert row["target_service"] == "embedding-worker"
+    assert row["runbook_id"] == "RB-429-RETRY-LOOP"
+    assert row["runbook_is_stale"] is False
+
+    decided = client.post(
+        "/triage/approve",
+        headers=SCOPED_APPROVER_HEADERS,
+        json={"thread_id": thread_id, "approved": True},
+    )
+    assert decided.status_code == 200
+    assert client.get("/approvals?decision=pending", headers=AGENT_HEADERS).json() == []
+    approved = client.get("/approvals?decision=approved", headers=AGENT_HEADERS).json()
+    assert [record["thread_id"] for record in approved] == [thread_id]
+    assert approved[0]["approver_id"] == APPROVER_IDENTITY
+    assert approved[0]["execution_result"].startswith("Successfully restarted embedding-worker")
+
+    # Newest first, with the limit capping the list.
+    second = client.post("/triage", headers=AGENT_HEADERS, json={"alert": DEFAULT_ALERT})
+    newest = client.get("/approvals", headers=AGENT_HEADERS).json()
+    assert [record["thread_id"] for record in newest] == [second.json()["thread_id"], thread_id]
+    assert len(client.get("/approvals?limit=1", headers=AGENT_HEADERS).json()) == 1
+
+
+def test_eval_scorecard_serves_the_recorded_run_to_reader_credentials(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The scorecard is the committed snapshot, readable by either role."""
+    _configure_scoped_keys(monkeypatch)
+    assert client.get("/evals/scorecard").status_code == 401
+    assert client.get("/evals/scorecard", headers=SCOPED_APPROVER_HEADERS).status_code == 200
+
+    served = client.get("/evals/scorecard", headers=AGENT_HEADERS)
+    assert served.status_code == 200
+    recorded = json.loads((PROJECT_ROOT / "evals" / "scorecard.json").read_text(encoding="utf-8"))
+    assert served.json() == recorded
+    assert recorded["violations"] == []
+    assert recorded["metrics"]["cases"] == len(recorded["results"])
+
+    # Without a recorded run the endpoint says so instead of failing.
+    monkeypatch.setattr(main_module, "SCORECARD_JSON", PROJECT_ROOT / "evals" / "missing.json")
+    assert client.get("/evals/scorecard", headers=AGENT_HEADERS).status_code == 404
+
+
+# ---------------------------------------------------------------------------
+# User sign-in (OpenID Connect): login redirect, callback, sessions, CSRF
+# ---------------------------------------------------------------------------
+
+OIDC_ISSUER = "https://idp.example.com/"
+OIDC_CLIENT_ID = "cloudguard-dashboard"
+OIDC_CLIENT_SECRET = "test-oidc-client-secret-0001"
+OIDC_BASE_URL = "https://cloudguard.example.com"
+OIDC_METADATA = {
+    "authorization_endpoint": "https://idp.example.com/authorize",
+    "token_endpoint": "https://idp.example.com/oauth/token",
+    "jwks_uri": "https://idp.example.com/.well-known/jwks.json",
+}
+
+
+def _configure_oidc(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("CLOUDGUARD_OIDC_ISSUER", OIDC_ISSUER)
+    monkeypatch.setenv("CLOUDGUARD_OIDC_CLIENT_ID", OIDC_CLIENT_ID)
+    monkeypatch.setenv("CLOUDGUARD_OIDC_CLIENT_SECRET", OIDC_CLIENT_SECRET)
+    monkeypatch.setenv("CLOUDGUARD_BASE_URL", OIDC_BASE_URL)
+    # The ID token is an HS256 JWT; the same long secret signs it in tests.
+    monkeypatch.setenv("CLOUDGUARD_JWT_SECRET", JWT_SECRET)
+
+
+async def _fake_discover(issuer: str) -> dict[str, str]:
+    return dict(OIDC_METADATA)
+
+
+def _id_claims(sub: str = "auth0|user-1", **extra: Any) -> dict[str, Any]:
+    now = int(time.time())
+    claims: dict[str, Any] = {
+        "iss": OIDC_ISSUER,
+        "aud": OIDC_CLIENT_ID,
+        "sub": sub,
+        "iat": now,
+        "exp": now + 3600,
+        "email": "sahla@example.com",
+        "email_verified": True,
+        "name": "Sahla",
+    }
+    claims.update(extra)
+    return claims
+
+
+def _id_token(claims: dict[str, Any], *, secret: str = JWT_SECRET, algorithm: str = "HS256", key: Any = None) -> str:
+    return pyjwt.encode(claims, key if key is not None else secret, algorithm=algorithm)
+
+
+def _start_sign_in(
+    client: TestClient,
+    monkeypatch: pytest.MonkeyPatch,
+    id_token: str,
+    *,
+    callback_params: dict[str, str] | None = None,
+    exchange_result: dict[str, Any] | None = None,
+) -> tuple[Any, Any, dict[str, list[str]], list[dict[str, Any]]]:
+    """Drive /auth/login and the callback with a stubbed discovery and token endpoint.
+
+    Returns (login response, callback response, parsed authorize-URL query, exchange calls).
+    """
+    monkeypatch.setattr(oidc_module, "discover", _fake_discover)
+    calls: list[dict[str, Any]] = []
+
+    async def fake_exchange(token_endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        calls.append({"endpoint": token_endpoint, **kwargs})
+        return exchange_result if exchange_result is not None else {"id_token": id_token, "token_type": "Bearer"}
+
+    monkeypatch.setattr(oidc_module, "exchange_code", fake_exchange)
+    login = client.get("/auth/login", follow_redirects=False)
+    assert login.status_code == 302, login.text
+    query = parse_qs(urlsplit(login.headers["location"]).query)
+    params = {"code": "one-time-code", "state": query["state"][0]}
+    params.update(callback_params or {})
+    callback = client.get("/auth/callback", params=params, follow_redirects=False)
+    return login, callback, query, calls
+
+
+def _set_cookie_values(response: Any, name: str) -> list[str]:
+    return [value for key, value in response.headers.multi_items() if key.lower() == "set-cookie" and value.startswith(name + "=")]
+
+
+def test_account_registration_lives_on_the_sign_in_screen_not_the_landing_page(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The provider's login page already offers sign-up; the landing page has no register button."""
+    for oidc_configured in (False, True):
+        if oidc_configured:
+            _configure_oidc(monkeypatch)
+        home = client.get("/")
+        assert home.status_code == 200
+        assert "/auth/login?intent=register" not in home.text
+        assert "Create account" not in home.text
+        assert "Create an account" not in home.text
+        assert "<!--register-" not in home.text
+    # The dashboard sign-in card carries the link, hidden until page script learns
+    # from /auth/status that user sign-in is configured.
+    assert 'id="sso-register" href="/auth/login?intent=register" hidden' in client.get("/dashboard").text
+
+
+def test_sign_in_is_off_until_configured(client: TestClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without OIDC settings the sign-in routes do not exist and the dashboard uses keys."""
+    assert client.get("/auth/status").json() == {"oidc": False}
+    assert client.get("/auth/login", follow_redirects=False).status_code == 404
+    assert client.get("/auth/callback", follow_redirects=False).status_code == 404
+    assert client.get("/auth/session").status_code == 401
+
+    # A partial or unsafe configuration disables sign-in instead of half-working.
+    monkeypatch.setenv("CLOUDGUARD_OIDC_ISSUER", OIDC_ISSUER)
+    assert client.get("/auth/status").json() == {"oidc": False}
+    _configure_oidc(monkeypatch)
+    monkeypatch.setenv("CLOUDGUARD_OIDC_ISSUER", "http://idp.example.com/")
+    assert client.get("/auth/status").json() == {"oidc": False}
+    monkeypatch.setenv("CLOUDGUARD_OIDC_ISSUER", "https://idp.example.com/")
+    assert client.get("/auth/status").json() == {"oidc": True}
+
+    # Behind a public host the base URL must be stated explicitly.
+    monkeypatch.setenv("CLOUDGUARD_BASE_URL", "")
+    login = client.get("/auth/login", follow_redirects=False)
+    assert login.status_code == 500
+    assert "CLOUDGUARD_BASE_URL" in login.json()["detail"]
+
+
+def test_sign_in_login_redirect_binds_state_and_pkce_to_the_browser(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_oidc(monkeypatch)
+    monkeypatch.setattr(oidc_module, "discover", _fake_discover)
+
+    login = client.get("/auth/login", follow_redirects=False)
+    assert login.status_code == 302
+    location = urlsplit(login.headers["location"])
+    assert f"{location.scheme}://{location.netloc}{location.path}" == OIDC_METADATA["authorization_endpoint"]
+    query = parse_qs(location.query)
+    assert query["response_type"] == ["code"]
+    assert query["client_id"] == [OIDC_CLIENT_ID]
+    assert query["redirect_uri"] == [f"{OIDC_BASE_URL}/auth/callback"]
+    assert "openid" in query["scope"][0].split()
+    assert query["code_challenge_method"] == ["S256"]
+    assert len(query["code_challenge"][0]) >= 43
+    assert query["prompt"] == ["login"]  # signing out really means signing in again
+
+    # Registration links ask Auth0's login page for its sign-up screen; sign-in links do not.
+    signup = client.get("/auth/login?intent=register", follow_redirects=False)
+    assert parse_qs(urlsplit(signup.headers["location"]).query)["screen_hint"] == ["signup"]
+    assert "screen_hint" not in query
+    ignored = client.get("/auth/login?intent=whatever", follow_redirects=False)
+    assert "screen_hint" not in parse_qs(urlsplit(ignored.headers["location"]).query)
+
+    # State and verifier ride in one HttpOnly, Secure, SameSite=Lax cookie scoped to /auth.
+    state_cookies = _set_cookie_values(login, "cg_oidc")
+    assert len(state_cookies) == 1
+    cookie = state_cookies[0]
+    assert "HttpOnly" in cookie and "Secure" in cookie and "SameSite=lax" in cookie.replace("Lax", "lax")
+    assert "Path=/auth" in cookie
+    assert f"cg_oidc={query['state'][0]}." in cookie
+
+    # The provider endpoint is only contacted when configured and reachable.
+    async def broken_discover(issuer: str) -> dict[str, str]:
+        raise oidc_module.OidcUnavailable("down")
+
+    monkeypatch.setattr(oidc_module, "discover", broken_discover)
+    unavailable = client.get("/auth/login", follow_redirects=False)
+    assert unavailable.status_code == 503
+
+    # Silent single sign-on can be requested explicitly; unknown values fall back to login.
+    _configure_oidc(monkeypatch)
+    monkeypatch.setattr(oidc_module, "discover", _fake_discover)
+    monkeypatch.setenv("CLOUDGUARD_OIDC_PROMPT", "none")
+    assert "prompt" not in parse_qs(urlsplit(client.get("/auth/login", follow_redirects=False).headers["location"]).query)
+    monkeypatch.setenv("CLOUDGUARD_OIDC_PROMPT", "bogus")
+    assert parse_qs(urlsplit(client.get("/auth/login", follow_redirects=False).headers["location"]).query)["prompt"] == ["login"]
+
+
+def test_sign_in_callback_exchanges_code_opens_session_and_grants_approver_read_access(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_oidc(monkeypatch)
+    token = _id_token(_id_claims())
+    login, callback, query, calls = _start_sign_in(client, monkeypatch, token)
+
+    # The exchange uses the one-time code, the same redirect URI, the client
+    # credentials, and the PKCE verifier whose S256 hash is the challenge sent at login.
+    assert len(calls) == 1
+    exchange = calls[0]
+    assert exchange["endpoint"] == OIDC_METADATA["token_endpoint"]
+    assert exchange["code"] == "one-time-code"
+    assert exchange["redirect_uri"] == f"{OIDC_BASE_URL}/auth/callback"
+    assert exchange["client_id"] == OIDC_CLIENT_ID
+    assert exchange["client_secret"] == OIDC_CLIENT_SECRET
+    verifier = exchange["code_verifier"]
+    digest = hashlib.sha256(verifier.encode("ascii")).digest()
+    challenge = base64.urlsafe_b64encode(digest).rstrip(b"=").decode("ascii")
+    assert challenge == query["code_challenge"][0]
+
+    # Success lands on the dashboard with an HttpOnly session cookie; the state cookie is gone.
+    assert callback.status_code == 302
+    assert callback.headers["location"] == "/dashboard"
+    session_cookies = _set_cookie_values(callback, "cg_session")
+    assert len(session_cookies) == 1
+    session_cookie = session_cookies[0]
+    assert "HttpOnly" in session_cookie and "Secure" in session_cookie and "Path=/" in session_cookie
+    assert "SameSite=lax" in session_cookie.replace("Lax", "lax")
+    assert "Max-Age=28800" in session_cookie  # default 8 hours
+    assert token not in session_cookie  # only an opaque id is stored in the browser
+    assert any("cg_oidc=" in value and ("Max-Age=0" in value or "expires=" in value.lower()) for value in _set_cookie_values(callback, "cg_oidc"))
+
+    # The session describes the person without exposing anything secret.
+    who = client.get("/auth/session")
+    assert who.status_code == 200
+    assert who.headers["cache-control"] == "no-store"
+    assert who.json() == {"key_id": "sahla@example.com", "name": "Sahla", "roles": ["approver"]}
+    assert token not in who.text
+
+    # An approver who signs in can read the queue, the chain verdict and the scorecard...
+    assert client.get("/approvals").status_code == 200
+    assert client.get("/audit/verify-chain").status_code == 200
+    assert client.get("/evals/scorecard").status_code == 200
+    me = client.get("/whoami").json()
+    assert me == {"key_id": "sahla@example.com", "roles": ["approver"], "kind": "session"}
+
+    # ...but cannot propose work, so a person cannot create and approve their own request.
+    refused = client.post("/triage", headers={"Sec-Fetch-Site": "same-origin"}, json={"alert": DEFAULT_ALERT})
+    assert refused.status_code == 403
+    assert client.get("/approvals").json() == []
+
+    # Reading from a fresh client without the cookie, or with a made-up one, is refused.
+    client.cookies.delete("cg_session")
+    assert client.get("/auth/session").status_code == 401
+    assert client.get("/approvals").status_code == 401
+    client.cookies.set("cg_session", "not-a-real-session")
+    assert client.get("/approvals").status_code == 401
+
+
+def test_sign_in_callback_refuses_a_callback_it_did_not_start(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_oidc(monkeypatch)
+    monkeypatch.setattr(oidc_module, "discover", _fake_discover)
+    exchanged: list[str] = []
+
+    async def fake_exchange(token_endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        exchanged.append(kwargs["code"])
+        return {"id_token": _id_token(_id_claims())}
+
+    monkeypatch.setattr(oidc_module, "exchange_code", fake_exchange)
+
+    # Mismatched state (CSRF / login-fixation attempt).
+    login = client.get("/auth/login", follow_redirects=False)
+    state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+    wrong = client.get("/auth/callback", params={"code": "c", "state": "forged-state"}, follow_redirects=False)
+    assert wrong.status_code == 302 and wrong.headers["location"] == "/dashboard?auth_error=state"
+    assert _set_cookie_values(wrong, "cg_session") == []
+
+    # No state cookie at all (callback opened in another browser).
+    state_cookie = client.cookies.get("cg_oidc")
+    client.cookies.delete("cg_oidc")
+    without_cookie = client.get("/auth/callback", params={"code": "c", "state": state}, follow_redirects=False)
+    assert without_cookie.headers["location"] == "/dashboard?auth_error=state"
+
+    # A provider-side refusal (user cancelled, access denied).
+    client.cookies.set("cg_oidc", state_cookie or "")
+    denied = client.get("/auth/callback", params={"error": "access_denied"}, follow_redirects=False)
+    assert denied.headers["location"] == "/dashboard?auth_error=provider"
+
+    # Missing code with a valid state.
+    no_code = client.get("/auth/callback", params={"state": state}, follow_redirects=False)
+    assert no_code.headers["location"] == "/dashboard?auth_error=state"
+
+    # None of those attempts ever reached the token endpoint.
+    assert exchanged == []
+    assert client.get("/auth/session").status_code == 401
+
+    # A token-endpoint failure is reported as a provider problem, not a crash.
+    async def failing_exchange(token_endpoint: str, **kwargs: Any) -> dict[str, Any]:
+        raise oidc_module.OidcUnavailable("token endpoint answered 500")
+
+    monkeypatch.setattr(oidc_module, "exchange_code", failing_exchange)
+    client.cookies.clear()
+    login = client.get("/auth/login", follow_redirects=False)
+    state = parse_qs(urlsplit(login.headers["location"]).query)["state"][0]
+    failed = client.get("/auth/callback", params={"code": "c", "state": state}, follow_redirects=False)
+    assert failed.headers["location"] == "/dashboard?auth_error=provider"
+    assert client.get("/auth/session").status_code == 401
+
+
+def test_sign_in_opens_no_session_for_a_token_that_fails_verification(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_oidc(monkeypatch)
+    now = int(time.time())
+    bad_tokens = {
+        "expired": _id_token(_id_claims(exp=now - 10, iat=now - 3600)),
+        "wrong audience": _id_token(_id_claims(aud="another-client")),
+        "wrong issuer": _id_token(_id_claims(iss="https://evil-idp.example.com/")),
+        "wrong signature": pyjwt.encode(_id_claims(), "some-other-long-secret-0123456789012345678901", algorithm="HS256"),
+        "no subject": _id_token({k: v for k, v in _id_claims().items() if k != "sub"}),
+        "unknown role": _id_token(_id_claims(roles=["viewer"])),
+        "empty role list": _id_token(_id_claims(roles=[])),
+        "missing token": "",
+    }
+    for label, token in bad_tokens.items():
+        client.cookies.clear()
+        _, callback, _, calls = _start_sign_in(
+            client,
+            monkeypatch,
+            token,
+            exchange_result={"id_token": token} if token else {"token_type": "Bearer"},
+        )
+        assert len(calls) == 1, label
+        assert callback.headers["location"] == "/dashboard?auth_error=token", label
+        assert _set_cookie_values(callback, "cg_session") == [], label
+        assert client.get("/auth/session").status_code == 401, label
+        assert client.get("/approvals").status_code == 401, label
+
+
+def test_sign_in_roles_default_to_approver_and_token_roles_override_the_default(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_oidc(monkeypatch)
+    same_origin = {"Sec-Fetch-Site": "same-origin"}
+
+    # A deployment that wants sign-in users to propose work sets CLOUDGUARD_OIDC_ROLES=agent.
+    monkeypatch.setenv("CLOUDGUARD_OIDC_ROLES", "agent")
+    _, callback, _, _ = _start_sign_in(client, monkeypatch, _id_token(_id_claims()))
+    assert callback.headers["location"] == "/dashboard"
+    assert client.get("/auth/session").json()["roles"] == ["agent"]
+    started = client.post("/triage", headers=same_origin, json={"alert": DEFAULT_ALERT})
+    assert started.status_code == 200
+    thread_id = started.json()["thread_id"]
+    # An agent-only user still cannot approve, even with the same-origin header.
+    refused = client.post("/triage/approve", headers=same_origin, json={"thread_id": thread_id, "approved": True})
+    assert refused.status_code == 403
+    assert client.get("/approvals").json()[0]["decision"] == "pending"
+    client.cookies.clear()
+
+    # A token that names both roles may propose and approve.
+    _, callback, _, _ = _start_sign_in(client, monkeypatch, _id_token(_id_claims(roles=["approver", "agent"])))
+    assert client.get("/auth/session").json()["roles"] == ["agent", "approver"]
+    started = client.post("/triage", headers=same_origin, json={"alert": DEFAULT_ALERT})
+    assert started.status_code == 200
+    approved = client.post(
+        "/triage/approve", headers=same_origin, json={"thread_id": started.json()["thread_id"], "approved": True}
+    )
+    assert approved.status_code == 200
+    client.cookies.clear()
+
+    # Namespaced cloudguard_roles are recognized.
+    monkeypatch.setenv("CLOUDGUARD_OIDC_ROLES", "")
+    _configure_oidc(monkeypatch)
+    _start_sign_in(client, monkeypatch, _id_token(_id_claims(cloudguard_roles=["cloudguard.approver"])))
+    assert client.get("/auth/session").json()["roles"] == ["approver"]
+    client.cookies.clear()
+    # A plain OIDC scope never grants a role: with the deployment default set to
+    # agent, a token whose scope says "approver" still gets only agent.
+    monkeypatch.setenv("CLOUDGUARD_OIDC_ROLES", "agent")
+    _start_sign_in(client, monkeypatch, _id_token(_id_claims(scope="openid profile email approver")))
+    assert client.get("/auth/session").json()["roles"] == ["agent"]
+
+
+def test_signed_in_approver_decides_under_their_verified_identity_and_blocks_cross_site_posts(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_oidc(monkeypatch)
+    _configure_scoped_keys(monkeypatch)  # an agent key lets us create work to decide on
+    first = client.post("/triage", headers=AGENT_HEADERS, json={"alert": DEFAULT_ALERT})
+    assert first.status_code == 200
+    first_id = first.json()["thread_id"]
+    second = client.post("/triage", headers=AGENT_HEADERS, json={"alert": DEFAULT_ALERT})
+    second_id = second.json()["thread_id"]
+    client.cookies.clear()
+
+    _, callback, _, _ = _start_sign_in(client, monkeypatch, _id_token(_id_claims()))
+    assert callback.headers["location"] == "/dashboard"
+    body = {"thread_id": first_id, "approved": True}
+
+    # A state-changing request without proof it came from this origin is refused.
+    bare = client.post("/triage/approve", json=body)
+    assert bare.status_code == 403
+    assert "Cross-site" in bare.json()["detail"]
+    foreign = client.post("/triage/approve", headers={"Origin": "https://evil.example"}, json=body)
+    assert foreign.status_code == 403
+    assert client.get("/approvals?decision=pending").json()[0]["thread_id"] == second_id
+
+    # With Origin matching the deployment, the decision goes through under the email identity.
+    via_origin = client.post("/triage/approve", headers={"Origin": OIDC_BASE_URL}, json=body)
+    assert via_origin.status_code == 200
+    assert via_origin.json()["status"] == "completed"
+    decided = client.get("/approvals?decision=approved").json()[0]
+    assert decided["approver_id"] == "sahla@example.com"
+    assert decided["execution_result"].startswith("Successfully restarted embedding-worker")
+
+    # Sec-Fetch-Site: same-origin is equally good proof (browsers send it on same-origin fetch).
+    via_fetch_metadata = client.post(
+        "/triage/approve",
+        headers={"Sec-Fetch-Site": "same-origin"},
+        json={"thread_id": second_id, "approved": False},
+    )
+    assert via_fetch_metadata.status_code == 200
+    rejected = client.get("/approvals?decision=rejected").json()[0]
+    assert rejected["approver_id"] == "sahla@example.com"
+
+    # The legacy X-Approver-Id header cannot override a signed-in user's identity.
+    client.cookies.clear()
+    third = client.post("/triage", headers=AGENT_HEADERS, json={"alert": DEFAULT_ALERT})
+    _, callback, _, _ = _start_sign_in(client, monkeypatch, _id_token(_id_claims(sub="auth0|user-2", email="unverified@example.com", email_verified=False, name="Unverified")))
+    assert callback.headers["location"] == "/dashboard"
+    assert client.get("/auth/session").json()["key_id"] == "auth0|user-2"  # unverified email is not used as identity
+    conflicting = client.post(
+        "/triage/approve",
+        headers={"Sec-Fetch-Site": "same-origin", "X-Approver-Id": "someone-else"},
+        json={"thread_id": third.json()["thread_id"], "approved": True},
+    )
+    assert conflicting.status_code == 403
+    accepted = client.post(
+        "/triage/approve",
+        headers={"Sec-Fetch-Site": "same-origin"},
+        json={"thread_id": third.json()["thread_id"], "approved": True},
+    )
+    assert accepted.status_code == 200
+    assert client.get("/approvals?decision=approved").json()[0]["approver_id"] == "auth0|user-2"
+
+
+def test_sign_out_ends_the_session_on_the_server_and_clears_the_cookie(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _configure_oidc(monkeypatch)
+    _, callback, _, _ = _start_sign_in(client, monkeypatch, _id_token(_id_claims()))
+    assert callback.headers["location"] == "/dashboard"
+    session_value = client.cookies.get("cg_session")
+    assert session_value
+    assert client.get("/approvals").status_code == 200
+
+    out = client.post("/auth/logout")
+    assert out.status_code == 200 and out.json() == {"ok": True}
+    clearing = _set_cookie_values(out, "cg_session")
+    assert clearing and ("Max-Age=0" in clearing[0] or "expires=" in clearing[0].lower())
+
+    # The old cookie value no longer works, even if someone replays it by hand.
+    assert client.get("/auth/session").status_code == 401
+    client.cookies.set("cg_session", session_value)
+    assert client.get("/auth/session").status_code == 401
+    assert client.get("/approvals").status_code == 401
+
+
+def test_session_store_and_token_expiry_bound_session_lifetime(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Sessions expire on their own clock and never outlive the token that opened them."""
+    now = [1000.0]
+    store = auth_module.SessionStore(clock=lambda: now[0])
+    record = auth_module.SessionRecord(
+        token="t", jwks_url="", issuer="", audience="", expires_at=1100.0
+    )
+    sid = store.put(record)
+    assert store.get(sid) is record
+    now[0] = 1099.0
+    assert store.get(sid) is record
+    now[0] = 1100.0
+    assert store.get(sid) is None
+    store.put(record)
+    store.clear()
+    assert store.get(sid) is None
+
+    # A session's expiry is capped by the ID token's own expiry, whatever the session TTL says.
+    _configure_oidc(monkeypatch)
+    monkeypatch.setenv("CLOUDGUARD_SESSION_HOURS", "24")
+    token = _id_token(_id_claims(exp=int(time.time()) + 300))
+    _, callback, _, _ = _start_sign_in(client, monkeypatch, token)
+    assert callback.headers["location"] == "/dashboard"
+    record = auth_module.sessions.get(client.cookies.get("cg_session"))
+    assert record is not None
+    assert record.expires_at <= time.time() + 301
+
+    # A stored token that stops verifying (revoked key, expiry) ends the session.
+    stored = auth_module.sessions._records[client.cookies.get("cg_session")]
+    expired = _id_token(_id_claims(exp=int(time.time()) - 10, iat=int(time.time()) - 3600))
+    auth_module.sessions._records[client.cookies.get("cg_session")] = replace(stored, token=expired)
+    assert client.get("/auth/session").status_code == 401
+    assert client.get("/approvals").status_code == 401
+
+
+def test_sign_in_accepts_rs256_tokens_from_the_providers_jwks_and_blocks_algorithm_confusion(
+    client: TestClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cryptography.hazmat.primitives import serialization
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    _configure_oidc(monkeypatch)
+    private_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    public_jwk = json.loads(pyjwt.algorithms.RSAAlgorithm.to_jwk(private_key.public_key()))
+    jwks = {"keys": [{**public_jwk, "kid": "idp-key-1", "alg": "RS256", "use": "sig"}]}
+
+    class _FakeJWKClient:
+        def __init__(self, keys: dict[str, Any]) -> None:
+            self._key_set = pyjwt.PyJWKSet.from_dict(keys)
+
+        def get_signing_key_from_jwt(self, token: str) -> Any:
+            return self._key_set[pyjwt.get_unverified_header(token)["kid"]]
+
+    monkeypatch.setattr(auth_module, "_jwk_client", lambda url: _FakeJWKClient(jwks))
+
+    signed = pyjwt.encode(_id_claims(), private_key, algorithm="RS256", headers={"kid": "idp-key-1"})
+    _, callback, _, _ = _start_sign_in(client, monkeypatch, signed)
+    assert callback.headers["location"] == "/dashboard"
+    assert client.get("/auth/session").json()["roles"] == ["approver"]
+    client.cookies.clear()
+
+    # An attacker who knows the public key cannot sign an HS256 token with it.
+    public_pem = private_key.public_key().public_bytes(
+        encoding=serialization.Encoding.PEM,
+        format=serialization.PublicFormat.SubjectPublicKeyInfo,
+    )
+    forged = _forge_hs256(_id_claims(sub="attacker"), public_pem, kid="idp-key-1")
+    _, callback, _, _ = _start_sign_in(client, monkeypatch, forged)
+    assert callback.headers["location"] == "/dashboard?auth_error=token"
+    assert client.get("/auth/session").status_code == 401

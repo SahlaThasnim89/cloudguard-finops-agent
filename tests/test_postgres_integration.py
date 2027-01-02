@@ -859,3 +859,44 @@ def test_hash_chain_detects_tampering_with_the_trigger_disabled(loop, runtime) -
 
     report = _run(loop, runtime.audit.verify_chain())
     assert report["valid"] is True, report["first_break"]
+
+
+# ---------------------------------------------------------------------------
+# Dashboard list query
+# ---------------------------------------------------------------------------
+
+
+def test_list_approvals_filters_orders_and_serializes_postgres_rows(loop, runtime) -> None:
+    """The dashboard's list query returns JSON-ready rows, newest first."""
+    first, second, third = _new_thread_id(), _new_thread_id(), _new_thread_id()
+    for thread_id in (first, second, third):
+        assert _run(loop, _record_pending(runtime, thread_id)) is True
+    assert _run(loop, runtime.audit.claim_approval(second)) is True
+    assert _run(loop, runtime.audit.record_decision(
+        thread_id=second,
+        decision="rejected",
+        approver_id="integration-test",
+        execution_result="Rejected by operator",
+    )) is True
+
+    mine = [
+        row for row in _run(loop, runtime.audit.list_approvals())
+        if row["thread_id"] in {first, second, third}
+    ]
+    assert [row["thread_id"] for row in mine] == [third, second, first]
+
+    pending_ids = [row["thread_id"] for row in _run(loop, runtime.audit.list_approvals("pending", 50))]
+    assert first in pending_ids and third in pending_ids and second not in pending_ids
+    rejected = {
+        row["thread_id"]: row
+        for row in _run(loop, runtime.audit.list_approvals("rejected", 50))
+    }
+    assert rejected[second]["approver_id"] == "integration-test"
+    assert len(_run(loop, runtime.audit.list_approvals(None, 1))) == 1
+
+    # Timestamps come back as ISO strings, in the shape the audit API model expects.
+    for row in mine:
+        assert isinstance(row["created_at"], str) and isinstance(row["expires_at"], str)
+        datetime.fromisoformat(row["created_at"])
+        assert row["cost_data"] == {"provider": "AWS"}
+    assert isinstance(mine[1]["decided_at"], str) and mine[1]["decision_hash"]

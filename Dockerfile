@@ -20,6 +20,8 @@ RUN .venv/bin/python -c "from fastembed import TextEmbedding; TextEmbedding(mode
 COPY app ./app
 COPY scripts ./scripts
 COPY runbooks ./runbooks
+# The recorded eval scorecard shown on the dashboard (the rest of evals/ is excluded).
+COPY evals/scorecard.json ./evals/scorecard.json
 
 FROM python:3.12-slim AS runtime
 
@@ -39,6 +41,7 @@ COPY --from=builder --chown=appuser:appuser /app/.venv /app/.venv
 COPY --from=builder --chown=appuser:appuser /app/app /app/app
 COPY --from=builder --chown=appuser:appuser /app/scripts /app/scripts
 COPY --from=builder --chown=appuser:appuser /app/runbooks /app/runbooks
+COPY --from=builder --chown=appuser:appuser /app/evals /app/evals
 COPY --from=builder --chown=appuser:appuser /app/.cache /app/.cache
 
 USER appuser

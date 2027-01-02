@@ -29,12 +29,14 @@ import json
 import logging
 import math
 import os
+import subprocess
 import sys
 import time
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator, Sequence
 from contextlib import asynccontextmanager, contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -506,6 +508,29 @@ def _to_json(results: Sequence[CaseResult], metrics: dict[str, Any]) -> dict[str
     }
 
 
+def _display_path(path: Path) -> str:
+    """Repo-relative path when possible, so recorded runs carry no local paths."""
+    try:
+        return path.resolve().relative_to(PROJECT_ROOT).as_posix()
+    except ValueError:
+        return str(path)
+
+
+def _git_commit() -> str | None:
+    """Short hash of the checked-out commit, for scorecard provenance."""
+    try:
+        completed = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return completed.stdout.strip() or None
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         description="Score the deterministic triage pipeline against a golden eval set."
@@ -547,8 +572,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.json or args.json_out:
         payload = _to_json(results, metrics)
-        payload["evals"] = str(args.evals)
+        payload["evals"] = _display_path(args.evals)
         payload["violations"] = violations
+        payload["generated_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        payload["commit"] = _git_commit()
         if args.json:
             print(json.dumps(payload, indent=2))
         if args.json_out:

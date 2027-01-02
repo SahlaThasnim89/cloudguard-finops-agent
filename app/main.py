@@ -11,28 +11,70 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import Body, Depends, FastAPI, HTTPException, Request
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, Request
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
+from fastapi.staticfiles import StaticFiles
 from langgraph.types import Command
 from pydantic import BaseModel, Field
 
 from app import slack as slack_module
 from app.agent import compute_expires_at
 from app.auth import (
+    Principal,
+    authenticate,
     auth_config_summary,
     require_agent_role,
     require_approver_role,
+    require_reader_role,
     resolve_approver_id,
 )
-from app.config import get_approval_lease_seconds, is_service_allowed
+from app.config import (
+    PROJECT_ROOT,
+    get_approval_lease_seconds,
+    is_service_allowed,
+)
 from app.ingest import load_runbook_markdown_files, parse_markdown_runbook
+from app.oidc import router as oidc_router
 from app.runtime import Runtime, create_runtime
 
 logger = logging.getLogger(__name__)
 
 DEFAULT_ALERT = "Daily AWS Bedrock/EC2 spend jumped from $45 to $310"
+
+# The dashboard is a static shell; everything it shows comes from an
+# authenticated endpoint. Only its script and stylesheet are served by the
+# static mount; the page itself is a route, so it always carries the headers below.
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+DASHBOARD_HTML = Path(__file__).resolve().parent / "templates" / "dashboard.html"
+HOME_HTML = Path(__file__).resolve().parent / "templates" / "home.html"
+SCORECARD_JSON = PROJECT_ROOT / "evals" / "scorecard.json"
+
+# The page holds API keys, so it may only load its own script and stylesheet,
+# talk to this origin, and never be framed.
+DASHBOARD_HEADERS = {
+    "Cache-Control": "no-store",
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; "
+        "connect-src 'self'; base-uri 'none'; form-action 'self'; "
+        "frame-ancestors 'none'"
+    ),
+    "X-Frame-Options": "DENY",
+    "Referrer-Policy": "no-referrer",
+}
+
+# The landing page shows the product screenshot, so it additionally allows
+# images from this origin; otherwise the same policy as the dashboard.
+HOME_HEADERS = {
+    **DASHBOARD_HEADERS,
+    "Content-Security-Policy": (
+        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; "
+        "connect-src 'self'; base-uri 'none'; form-action 'self'; "
+        "frame-ancestors 'none'"
+    ),
+}
 
 
 @asynccontextmanager
@@ -198,6 +240,14 @@ class ChainVerification(BaseModel):
     verified_decisions: int
     first_break: ChainBreak | None = None
     errors: list[ChainBreak] = []
+
+
+class WhoamiResponse(BaseModel):
+    """Identity and roles carried by the caller's credential."""
+
+    key_id: str
+    roles: list[str]
+    kind: Literal["api_key", "jwt", "dev_key", "session"]
 
 
 class EvalExportRecord(BaseModel):
@@ -465,9 +515,15 @@ async def health() -> HealthResponse:
 
 
 @app.get("/", include_in_schema=False)
-async def root() -> RedirectResponse:
-    """Send visitors to the interactive API docs."""
-    return RedirectResponse("/docs")
+async def home() -> FileResponse:
+    """Serve the public product landing page; its dashboard button leads to sign-in."""
+    return FileResponse(HOME_HTML, media_type="text/html", headers=HOME_HEADERS)
+
+
+@app.get("/login", include_in_schema=False)
+async def login_alias() -> RedirectResponse:
+    """Sign-in alias: the dashboard shows its sign-in screen when there is no session."""
+    return RedirectResponse("/dashboard")
 
 
 @app.post(
@@ -780,7 +836,7 @@ async def export_golden_evals(request: Request) -> list[EvalExportRecord]:
 @app.get(
     "/audit/verify-chain",
     response_model=ChainVerification,
-    dependencies=[Depends(require_agent_role)],
+    dependencies=[Depends(require_reader_role)],
 )
 async def verify_audit_chain(request: Request) -> ChainVerification:
     """Verify the tamper-evident hash chain of the approval audit log.
@@ -806,6 +862,59 @@ async def get_audit_trail(thread_id: str, request: Request) -> list[AuditEntry]:
             detail=f"No audit entries found for thread '{thread_id}'.",
         )
     return [AuditEntry(**row)]
+
+
+@app.get("/whoami", response_model=WhoamiResponse)
+async def whoami(principal: Principal = Depends(authenticate)) -> WhoamiResponse:
+    """Identify the caller's credential; used by the dashboard login and CLI checks."""
+    return WhoamiResponse(
+        key_id=principal.key_id, roles=principal.role_names, kind=principal.kind
+    )
+
+
+@app.get(
+    "/approvals",
+    response_model=list[AuditEntry],
+    dependencies=[Depends(require_reader_role)],
+)
+async def list_approvals(
+    request: Request,
+    decision: str | None = Query(
+        None, pattern="^(pending|processing|approved|rejected|expired)$"
+    ),
+    limit: int = Query(50, ge=1, le=200),
+) -> list[AuditEntry]:
+    """List approval audit records, newest first."""
+    runtime = _runtime(request)
+    rows = await runtime.audit.list_approvals(decision, limit)
+    return [AuditEntry(**row) for row in rows]
+
+
+@app.get(
+    "/evals/scorecard",
+    response_model=None,
+    dependencies=[Depends(require_reader_role)],
+)
+async def eval_scorecard() -> JSONResponse:
+    """Serve the last recorded evaluation scorecard (``evals/scorecard.json``)."""
+    if not SCORECARD_JSON.is_file():
+        raise HTTPException(
+            status_code=404, detail="No evaluation scorecard has been recorded."
+        )
+    return JSONResponse(content=json.loads(SCORECARD_JSON.read_text(encoding="utf-8")))
+
+
+@app.get("/dashboard", include_in_schema=False)
+async def dashboard() -> FileResponse:
+    """Serve the approval and audit dashboard; its data endpoints stay authenticated."""
+    return FileResponse(DASHBOARD_HTML, media_type="text/html", headers=DASHBOARD_HEADERS)
+
+
+# User sign-in (OpenID Connect): must be declared before the static mount.
+app.include_router(oidc_router)
+
+
+app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
 
 
 def selector_loop_factory(use_subprocess: bool = False) -> asyncio.AbstractEventLoop:

@@ -18,6 +18,11 @@ Accepted credentials:
   ``CLOUDGUARD_JWT_SECRET`` (HS*) or ``CLOUDGUARD_JWT_JWKS_URL``
   (RS/ES/PS/EdDSA). Roles come from the ``cloudguard_roles``, ``roles``, or
   ``scope`` claim (the first one present wins).
+* Browser sessions for people who sign in through OpenID Connect (see
+  ``app/oidc.py``): an HttpOnly cookie holds an opaque session id, the
+  verified ID token stays server-side, and every request re-verifies it.
+  Signed-in users hold the deployment's default roles
+  (``CLOUDGUARD_OIDC_ROLES``, approver only) unless the token names roles.
 * The legacy shared ``CLOUDGUARD_API_KEY``: a local-dev fallback that keeps
   both roles so existing scripts and tests keep working.
 
@@ -30,6 +35,7 @@ import hashlib
 import hmac
 import logging
 import math
+import secrets
 import threading
 import time
 from collections import deque
@@ -37,9 +43,10 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from enum import Enum
 from typing import Any, Literal
+from urllib.parse import urlparse
 
 import jwt
-from fastapi import Depends, HTTPException, Request, Response, Security
+from fastapi import Cookie, Depends, HTTPException, Request, Response, Security
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials, HTTPBearer
 
 from app.config import (
@@ -50,6 +57,9 @@ from app.config import (
     get_jwt_issuer,
     get_jwt_jwks_url,
     get_jwt_secret,
+    get_oidc_default_roles,
+    get_oidc_settings,
+    get_public_base_url,
     get_rate_limit_requests,
     get_rate_limit_window_seconds,
 )
@@ -70,8 +80,13 @@ ASYMMETRIC_ALGORITHMS = (
     "EdDSA",
 )
 ROLE_CLAIMS = ("cloudguard_roles", "roles", "scope", "scp")
+# A sign-in token names its roles with one of these; ``scope`` is excluded
+# because OpenID Connect login always requests scopes such as "openid email".
+SESSION_ROLE_CLAIMS = ("cloudguard_roles", "roles")
 JWKS_CACHE_SECONDS = 300.0
 BUCKETS_BEFORE_PRUNE = 10_000
+SESSION_COOKIE_NAME = "cg_session"
+SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS"})
 
 api_key_scheme = APIKeyHeader(
     name="X-API-Key",
@@ -112,12 +127,14 @@ class Role(str, Enum):
 
 @dataclass(frozen=True)
 class Principal:
-    """Authenticated caller resolved from an API key or a signed JWT."""
+    """Authenticated caller resolved from an API key, a signed JWT, or a browser session."""
 
     key_id: str
     roles: frozenset[Role]
     identity: str | None = None
-    kind: Literal["api_key", "jwt", "dev_key"] = "api_key"
+    kind: Literal["api_key", "jwt", "dev_key", "session"] = "api_key"
+    # Friendly label for a signed-in user (name or email); None for credentials.
+    display_name: str | None = None
 
     def has_role(self, role: Role) -> bool:
         return role in self.roles
@@ -228,20 +245,25 @@ def _jwk_client(url: str) -> jwt.PyJWKClient:
     return client
 
 
+def _roles_in(raw: Any) -> set[Role]:
+    """Collect the recognized role names in a claim value (list or space-separated string)."""
+    items = raw if isinstance(raw, (list, tuple, set)) else str(raw).split()
+    roles: set[Role] = set()
+    for item in items:
+        # Accept plain ("approver") and namespaced ("cloudguard.approver") names.
+        name = str(item).strip().lower().rsplit(".", 1)[-1]
+        if name in Role._value2member_map_:
+            roles.add(Role(name))
+    return roles
+
+
 def _roles_from_claims(claims: Mapping[str, Any]) -> frozenset[Role]:
     """Read roles from the first present claim in ROLE_CLAIMS (list or string)."""
     for claim in ROLE_CLAIMS:
         raw = claims.get(claim)
         if raw is None:
             continue
-        items = raw if isinstance(raw, (list, tuple, set)) else str(raw).split()
-        roles: set[Role] = set()
-        for item in items:
-            # Accept plain ("approver") and namespaced ("cloudguard.approver") names.
-            name = str(item).strip().lower().rsplit(".", 1)[-1]
-            if name in Role._value2member_map_:
-                roles.add(Role(name))
-        return frozenset(roles)
+        return frozenset(_roles_in(raw))
     return frozenset()
 
 
@@ -264,39 +286,53 @@ def _principal_from_jwt(token: str, claims: Mapping[str, Any]) -> Principal | No
     )
 
 
+def _decode_token(
+    token: str, *, jwks_url: str, secret: str, issuer: str, audience: str
+) -> dict[str, Any] | None:
+    """Verify a JWT's signature and ``exp`` (plus ``iss``/``aud`` when given); return its claims.
+
+    Fails closed: returns None when neither verifier is configured, when the
+    token's algorithm is not one of the configured verifiers', or on any error.
+    """
+    if not secret and not jwks_url:
+        return None
+    try:
+        algorithm = jwt.get_unverified_header(token).get("alg")
+        kwargs: dict[str, Any] = {"options": {"require": ["exp"]}}
+        if audience:
+            kwargs["audience"] = audience
+        if issuer:
+            kwargs["issuer"] = issuer
+        if algorithm in HMAC_ALGORITHMS and secret:
+            return jwt.decode(token, secret, algorithms=list(HMAC_ALGORITHMS), **kwargs)
+        if algorithm in ASYMMETRIC_ALGORITHMS and jwks_url:
+            signing_key = _jwk_client(jwks_url).get_signing_key_from_jwt(token)
+            return jwt.decode(
+                token, signing_key.key, algorithms=list(ASYMMETRIC_ALGORITHMS), **kwargs
+            )
+    except jwt.PyJWTError as exc:
+        logger.info("Rejected JWT: %s", type(exc).__name__)
+        return None
+    except Exception:
+        logger.exception("JWT verification failed unexpectedly")
+        return None
+    return None
+
+
 def verify_jwt(token: str) -> Principal | None:
     """Verify a bearer JWT (signature, ``exp``, and optional ``iss``/``aud``).
 
     Returns None when JWT auth is disabled, the token is invalid, or it carries
     no CloudGuard role. Verification fails closed on any error.
     """
-    secret = get_jwt_secret()
-    jwks_url = get_jwt_jwks_url()
-    if not secret and not jwks_url:
-        return None
-    try:
-        algorithm = jwt.get_unverified_header(token).get("alg")
-        kwargs: dict[str, Any] = {"options": {"require": ["exp"]}}
-        audience = get_jwt_audience()
-        issuer = get_jwt_issuer()
-        if audience:
-            kwargs["audience"] = audience
-        if issuer:
-            kwargs["issuer"] = issuer
-        if algorithm in HMAC_ALGORITHMS and secret:
-            claims = jwt.decode(token, secret, algorithms=list(HMAC_ALGORITHMS), **kwargs)
-        elif algorithm in ASYMMETRIC_ALGORITHMS and jwks_url:
-            signing_key = _jwk_client(jwks_url).get_signing_key_from_jwt(token)
-            claims = jwt.decode(
-                token, signing_key.key, algorithms=list(ASYMMETRIC_ALGORITHMS), **kwargs
-            )
-        else:
-            return None
-    except jwt.PyJWTError as exc:
-        logger.info("Rejected bearer JWT: %s", type(exc).__name__)
-        return None
-    except Exception:
-        logger.exception("Bearer JWT verification failed unexpectedly")
+    claims = _decode_token(
+        token,
+        jwks_url=get_jwt_jwks_url(),
+        secret=get_jwt_secret(),
+        issuer=get_jwt_issuer(),
+        audience=get_jwt_audience(),
+    )
+    if claims is None:
         return None
     return _principal_from_jwt(token, claims)
 
@@ -349,25 +385,231 @@ rate_limiter = SlidingWindowRateLimiter()
 
 
 # ---------------------------------------------------------------------------
+# Browser sessions (OpenID Connect sign-in)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class SessionRecord:
+    """A signed-in browser session: the ID token plus everything that verifies it."""
+
+    token: str
+    jwks_url: str
+    issuer: str
+    audience: str
+    expires_at: float
+
+
+class SessionStore:
+    """In-memory sessions for signed-in users, keyed by an unguessable id.
+
+    State is per process, like the rate limiter: run a single worker, and
+    accept that a restart asks people to sign in again.
+    """
+
+    def __init__(self, clock: Callable[[], float] = time.time) -> None:
+        self.clock = clock
+        self._records: dict[str, SessionRecord] = {}
+        self._lock = threading.Lock()
+
+    def put(self, record: SessionRecord) -> str:
+        """Store ``record`` and return a fresh opaque session id."""
+        session_id = secrets.token_urlsafe(32)
+        with self._lock:
+            self._prune()
+            self._records[session_id] = record
+        return session_id
+
+    def get(self, session_id: str | None) -> SessionRecord | None:
+        """Return the live record for ``session_id``, dropping it once expired."""
+        if not session_id:
+            return None
+        with self._lock:
+            record = self._records.get(session_id)
+            if record is None:
+                return None
+            if record.expires_at <= self.clock():
+                del self._records[session_id]
+                return None
+            return record
+
+    def drop(self, session_id: str | None) -> None:
+        with self._lock:
+            self._records.pop(session_id or "", None)
+
+    def clear(self) -> None:
+        with self._lock:
+            self._records.clear()
+
+    def _prune(self) -> None:
+        now = self.clock()
+        for key in [key for key, record in self._records.items() if record.expires_at <= now]:
+            del self._records[key]
+
+
+sessions = SessionStore()
+
+
+def _session_roles(claims: Mapping[str, Any]) -> frozenset[Role]:
+    """Roles for a signed-in user: the token's own, or else the deployment's default.
+
+    When the token names roles, only the names it names count, so a token that
+    says "viewer" gets nothing rather than silently gaining the default role.
+    """
+    named = [claims[claim] for claim in SESSION_ROLE_CLAIMS if claims.get(claim) is not None]
+    if not named:
+        return frozenset(Role(name) for name in get_oidc_default_roles())
+    roles: set[Role] = set()
+    for raw in named:
+        roles |= _roles_in(raw)
+    return frozenset(roles)
+
+
+def _session_principal(claims: Mapping[str, Any]) -> Principal | None:
+    subject = str(claims.get("sub") or "").strip()
+    if not subject:
+        logger.warning("Refused sign-in token without a subject (sub) claim")
+        return None
+    roles = _session_roles(claims)
+    if not roles:
+        logger.warning("Refused sign-in token whose roles CloudGuard does not recognize")
+        return None
+    # Only a provider-verified email may stand for the person in the audit log.
+    email = str(claims.get("email") or "").strip()
+    identity = email if email and claims.get("email_verified") is True else subject
+    name = str(claims.get("name") or "").strip() or identity
+    return Principal(
+        key_id=identity,
+        roles=roles,
+        identity=identity,
+        kind="session",
+        display_name=name,
+    )
+
+
+def create_session(
+    id_token: str | None,
+    *,
+    jwks_url: str,
+    issuer: str,
+    audience: str,
+    ttl_seconds: float,
+) -> str | None:
+    """Open a browser session for a sign-in ID token; return its opaque session id.
+
+    The token must verify (signature, expiry, issuer, audience) and carry a
+    subject and a usable role. The session never outlives the token itself.
+    """
+    if not id_token:
+        return None
+    claims = _decode_token(
+        id_token,
+        jwks_url=jwks_url,
+        secret=get_jwt_secret(),
+        issuer=issuer,
+        audience=audience,
+    )
+    if claims is None or _session_principal(claims) is None:
+        logger.info("Refused to open a session for an ID token that failed verification")
+        return None
+    expires_at = min(time.time() + ttl_seconds, float(claims["exp"]))
+    if expires_at <= time.time():
+        return None
+    return sessions.put(
+        SessionRecord(
+            token=id_token,
+            jwks_url=jwks_url,
+            issuer=issuer,
+            audience=audience,
+            expires_at=expires_at,
+        )
+    )
+
+
+def resolve_session(session_id: str | None) -> Principal | None:
+    """Re-verify the signed-in user behind ``session_id``; None when the session is gone."""
+    record = sessions.get(session_id)
+    if record is None:
+        return None
+    claims = _decode_token(
+        record.token,
+        jwks_url=record.jwks_url,
+        secret=get_jwt_secret(),
+        issuer=record.issuer,
+        audience=record.audience,
+    )
+    if claims is None:
+        sessions.drop(session_id)
+        return None
+    return _session_principal(claims)
+
+
+def _origin(url: str) -> str:
+    parsed = urlparse(url)
+    return f"{parsed.scheme}://{parsed.netloc}".lower()
+
+
+def _require_same_origin(request: Request) -> None:
+    """Refuse a cookie-authenticated state change that another site triggered.
+
+    A browser marks its own requests ``Sec-Fetch-Site: same-origin``; older
+    ones are checked on ``Origin``. Without either proof the request fails.
+    """
+    site = (request.headers.get("sec-fetch-site") or "").strip().lower()
+    if site in ("same-origin", "none"):
+        return
+    origin = (request.headers.get("origin") or "").strip().lower()
+    allowed = {_origin(str(request.base_url))}
+    configured = get_public_base_url()
+    if configured:
+        allowed.add(_origin(configured))
+    if origin and origin in allowed:
+        return
+    raise HTTPException(
+        status_code=403,
+        detail=(
+            "Cross-site requests are refused for signed-in sessions. Send the "
+            "request from the dashboard's own origin."
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
 # FastAPI dependencies
 # ---------------------------------------------------------------------------
 
 
 def authenticate(
+    request: Request,
     response: Response,
     x_api_key: str | None = Security(api_key_scheme),
     authorization: HTTPAuthorizationCredentials | None = Security(bearer_scheme),
+    cg_session: str | None = Cookie(
+        default=None, alias=SESSION_COOKIE_NAME, include_in_schema=False
+    ),
 ) -> Principal:
-    """Resolve the caller's credential and apply the per-key sliding-window limit."""
+    """Resolve the caller's credential and apply the per-key sliding-window limit.
+
+    Credentials are tried in turn: scoped or legacy API key, bearer JWT, then
+    the browser session cookie. A session may only change state when the
+    request provably comes from this origin.
+    """
     principal = _resolve_static_key((x_api_key or "").strip())
     if principal is None and authorization is not None:
         principal = verify_jwt(authorization.credentials)
     if principal is None:
+        principal = resolve_session(cg_session)
+    if principal is None:
         raise HTTPException(
             status_code=401,
-            detail="Invalid or missing credentials: supply a valid X-API-Key or Authorization: Bearer <token>.",
+            detail=(
+                "Invalid or missing credentials: supply a valid X-API-Key or "
+                "Authorization: Bearer <token>, or sign in through the dashboard."
+            ),
             headers={"WWW-Authenticate": "ApiKey, Bearer"},
         )
+    if principal.kind == "session" and request.method.upper() not in SAFE_METHODS:
+        _require_same_origin(request)
 
     limit = get_rate_limit_requests()
     window_seconds = get_rate_limit_window_seconds()
@@ -431,6 +673,10 @@ def require_role(*roles: Role) -> Callable[..., Principal]:
 
 require_agent_role = require_role(Role.AGENT)
 require_approver_role = require_role(Role.APPROVER)
+# Reading the approval queue, the chain verdict and the scorecard: agents keep
+# their access, and a person who signs in to decide needs to see what they are
+# deciding on. Anything with either role qualifies.
+require_reader_role = require_role(Role.AGENT, Role.APPROVER)
 
 
 def resolve_approver_id(
@@ -470,5 +716,6 @@ def auth_config_summary() -> dict[str, Any]:
         "approver_keys": sum(1 for p in principals if p.kind == "api_key" and p.has_role(Role.APPROVER)),
         "legacy_shared_key": any(p.kind == "dev_key" for p in principals),
         "jwt": "jwks" if get_jwt_jwks_url() else "hs*" if get_jwt_secret() else "disabled",
+        "user_sign_in": "configured" if get_oidc_settings() else "disabled",
         "rate_limit": f"{get_rate_limit_requests()}/{get_rate_limit_window_seconds():g}s",
     }
