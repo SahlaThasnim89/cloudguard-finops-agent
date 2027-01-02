@@ -1,0 +1,158 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CloudGuard AI — Approval &amp; runbook-governance gateway for AI agents</title>
+  <meta name="description" content="CloudGuard AI puts a human approval gate between AI agents and high-risk infrastructure actions: allowlist checks, runbook grounding, verified approvals and a tamper-evident audit chain.">
+  <link rel="stylesheet" href="/static/home.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="wrap header-inner">
+      <a class="brand" href="/" aria-label="CloudGuard AI home">
+        <span class="mark" aria-hidden="true"></span>
+        <span>CloudGuard AI</span>
+      </a>
+      <nav class="site-nav" aria-label="Main">
+        <a href="#how-it-works">How it works</a>
+        <a href="#features">Features</a>
+        <a href="/docs" target="_blank" rel="noopener noreferrer">API docs ↗</a>
+      </nav>
+      <div class="header-actions">
+        <span class="signed-in" id="home-signed-in" hidden>Signed in as <code id="home-who"></code></span>
+        <a class="btn btn--ghost btn--sm" id="home-signin" href="/login">Sign in</a>
+        <a class="btn btn--solid btn--sm" href="/dashboard">Open dashboard</a>
+        <button class="btn btn--ghost btn--sm btn--icon" id="home-theme" type="button" aria-label="Invert colours" title="Invert colours"><span class="theme-ico" aria-hidden="true"></span></button>
+      </div>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="wrap hero-inner">
+        <p class="eyebrow">Approval &amp; runbook-governance gateway for AI agents</p>
+        <h1>AI agents propose. People approve. Nothing runs unrecorded.</h1>
+        <p class="hero-lede">CloudGuard AI sits between autonomous agents and your high-risk infrastructure actions. Every proposed tool call is checked against an allowlist, grounded in your runbooks, held until a verified person approves, and written to a tamper-evident audit chain.</p>
+        <div class="hero-actions">
+          <a class="btn btn--solid btn--lg" href="/dashboard">Open the dashboard</a>
+          <a class="btn btn--lg" href="#how-it-works">See how it works</a>
+        </div>
+        <p class="hero-note">Opening the dashboard asks you to sign in if you are not already.</p>
+      </div>
+      <div class="wrap hero-shot-wrap">
+        <figure class="shot">
+          <div class="shot-bar" aria-hidden="true"><span></span><span></span><span></span></div>
+          <img src="/static/dashboard-preview.png" width="1440" height="1483" alt="The CloudGuard AI dashboard: pending approvals with runbook citations, the audit hash chain status, the eval scorecard and recent decisions">
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="why">
+      <div class="wrap">
+        <p class="kicker">Why CloudGuard</p>
+        <h2 class="section-title">Autonomous agents need a control, not a prompt.</h2>
+        <p class="section-lede">A prompt that says &ldquo;be careful&rdquo; is not a guardrail. CloudGuard puts the boundary in code, between the agent and the infrastructure it wants to change.</p>
+        <div class="cards cards--3">
+          <article class="card">
+            <h3>Agents act in seconds</h3>
+            <p>A restart, a key rotation, a drained cluster: an agent can propose it before anyone has read the alert. A pause is only safe if a person can approve it quickly and see exactly what they are approving.</p>
+          </article>
+          <article class="card">
+            <h3>A prompt is not a control</h3>
+            <p>Instructions in a system prompt can be argued with. An allowlist, a role check and an approval gate cannot: CloudGuard enforces them on every call, whoever the agent is.</p>
+          </article>
+          <article class="card">
+            <h3>Approvals without a record</h3>
+            <p>Decisions buried in chat leave no evidence. Every CloudGuard decision records who approved what, which runbook it was grounded in, and what actually ran.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section--alt" id="how-it-works">
+      <div class="wrap">
+        <p class="kicker">How it works</p>
+        <h2 class="section-title">Four steps between a proposal and an action.</h2>
+        <ol class="steps">
+          <li>
+            <span class="step-no">01</span>
+            <h3>An agent proposes</h3>
+            <p>Any agent submits a tool call to <code>POST /gate/evaluate</code>, or an alert to <code>POST /triage</code>. <code>ALLOWED_SERVICES</code> rejects forbidden targets on the spot.</p>
+          </li>
+          <li>
+            <span class="step-no">02</span>
+            <h3>CloudGuard grounds it</h3>
+            <p>The action is matched against a versioned Markdown runbook in Postgres with pgvector. The citation, staleness flag and drift check travel with the request.</p>
+          </li>
+          <li>
+            <span class="step-no">03</span>
+            <h3>A person decides</h3>
+            <p>Execution pauses for up to 24 hours. An approver signs off in the dashboard or with a signed Slack button. An agent credential can never approve its own proposal.</p>
+          </li>
+          <li>
+            <span class="step-no">04</span>
+            <h3>It runs, and it is recorded</h3>
+            <p>Behind an atomic claim, a lease, an expiry check and a drift guard, the tool runs. The decision is sealed into a SHA-256 hash chain anyone can verify.</p>
+          </li>
+        </ol>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="wrap">
+        <p class="kicker">What you get</p>
+        <h2 class="section-title">Everything a high-risk action needs to be trusted.</h2>
+        <div class="cards cards--3">
+          <article class="card">
+            <h3>Approval gate for any agent</h3>
+            <p>One endpoint for LangGraph, Claude Code, CrewAI or any MCP client. Proposals pause at a human checkpoint with a 24-hour approval window and an audit row.</p>
+          </article>
+          <article class="card">
+            <h3>Runbook grounding and drift guard</h3>
+            <p>Actions are grounded in the exact runbook chunk, with stale-SOP warnings. A breaking edit to the runbook, or a service that recovers while waiting, aborts execution.</p>
+          </article>
+          <article class="card">
+            <h3>Tamper-evident audit chain</h3>
+            <p>Every audit row carries a SHA-256 hash over its request columns and the previous row's hash. <code>GET /audit/verify-chain</code> reports any rewritten, reordered or deleted row.</p>
+          </article>
+          <article class="card">
+            <h3>Crash-safe execution lease</h3>
+            <p>Claimed work is held under a lease that the worker renews while its tool call runs. If a worker dies, another approver can reclaim the thread once the lease lapses.</p>
+          </article>
+          <article class="card">
+            <h3>Separation of duties</h3>
+            <p>Agent keys propose and read; approver credentials decide. People can sign in with an OpenID Connect account (Auth0) instead of holding keys. Every credential is rate limited.</p>
+          </article>
+          <article class="card">
+            <h3>Measured, not asserted</h3>
+            <p>A committed eval scorecard replays golden triage and governance cases in CI. Unsafe actions must be blocked and approval-gate bypasses must stay at zero.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section cta" id="start">
+      <div class="wrap cta-inner">
+        <h2>See the approval gate in action.</h2>
+        <p>Open the dashboard to review pending approvals, check the audit hash chain and read the last eval scorecard. If you are not signed in, you will be asked to.</p>
+        <div class="hero-actions">
+          <a class="btn btn--solid btn--lg" href="/dashboard">Open the dashboard</a>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="site-footer">
+    <div class="wrap footer-inner">
+      <span>CloudGuard AI · approval &amp; runbook-governance gateway for AI agents</span>
+      <span class="footer-links">
+        <a href="/docs">API reference</a>
+        <a href="/dashboard">Dashboard</a>
+        <a href="https://github.com/SahlaThasnim89/cloudguard-finops-agent" target="_blank" rel="noopener noreferrer">GitHub ↗</a>
+      </span>
+    </div>
+  </footer>
+  <script src="/static/home.js" defer></script>
+</body>
+</html>
