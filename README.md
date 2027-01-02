@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/SahlaThasnim89/cloudguard-finops-agent/actions/workflows/ci.yml/badge.svg)](https://github.com/SahlaThasnim89/cloudguard-finops-agent/actions/workflows/ci.yml)
 
-**▶ Live interactive API demo: [cloudguard-ai-vr4c.onrender.com/docs](https://cloudguard-ai-vr4c.onrender.com/docs)** — it runs on a free Render instance that sleeps after 15 minutes of inactivity, so the first request can take about 60 seconds to wake it.
+**▶ Live demo: [home](https://cloudguard-ai-vr4c.onrender.com/) · [dashboard](https://cloudguard-ai-vr4c.onrender.com/dashboard) · [API reference](https://cloudguard-ai-vr4c.onrender.com/docs)** — it runs on a free Render instance that sleeps after 15 minutes of inactivity, so the first request can take about 60 seconds to wake it.
 
 CloudGuard AI is a safety-first AI agent governance and human-in-the-loop (HITL) approval gateway that sits between autonomous agents (LangGraph, Claude Code, CrewAI, MCP clients) and high-risk infrastructure actions.
 
@@ -19,11 +19,11 @@ Autonomous agents fail in production when tool calls run without deterministic g
 
 ## Live Demo
 
-**[Open the interactive API docs →](https://cloudguard-ai-vr4c.onrender.com/docs)**
+**[Open the product home page →](https://cloudguard-ai-vr4c.onrender.com/)** · [Dashboard](https://cloudguard-ai-vr4c.onrender.com/dashboard) · [API reference](https://cloudguard-ai-vr4c.onrender.com/docs)
 
 - **What is deployed:** the `main` branch of this repository, built by Render from the `Dockerfile` on every push and connected to a hosted Postgres + pgvector database (see [Deploy](#deploy)).
 - **What to expect:** the free instance sleeps after 15 minutes without traffic and takes about 60 seconds to wake on the first request. After that, a triage takes roughly 15 seconds.
-- **What you can do there:** read the full API reference. The deployed service has no public API key, so visitors cannot call its endpoints. To run the whole approve-and-execute flow yourself, use the next section; it needs no database or cloud account.
+- **What you can do there:** read the product introduction at `/` and the full API reference. **Sign in** and **Open dashboard** lead to the sign-in screen, which asks for an account when user sign-in is enabled (its login page also links to sign-up). The deployed service has no public API key, so visitors cannot sign in or call its endpoints. To use the dashboard and run the whole approve-and-execute flow yourself, use the next section; it needs no database or cloud account.
 
 ## Architecture — CloudGuard as an Agent Governance Gateway
 
@@ -91,8 +91,47 @@ curl -s -X POST http://localhost:8001/triage/approve \
 # -> "status": "completed"
 ```
 
-Open `http://localhost:8001/docs` for the interactive API reference. The
+The same flow is easier to follow in the dashboard: open
+`http://localhost:8001/dashboard` and sign in with `dev-cloudguard-key` in both
+fields. `http://localhost:8001/docs` has the interactive API reference. The
 [Quickstart](#quickstart) covers Postgres, scoped keys, and Slack approvals.
+
+## Home Page and Dashboard
+
+`/` is the public home page: a product introduction (the problem, how the
+approval gate works, and the main capabilities), the dashboard screenshot, and
+the ways in — **Sign in** and **Open dashboard**. **Sign in** (`/login`) and
+**Open dashboard** both lead to `/dashboard`, which shows the sign-in screen
+whenever there is no session, so a visitor who wants to start operating is
+asked to sign in first. New users can create an account from the provider's
+sign-in page, or from the **Create an account** link on the dashboard's sign-in
+screen. The home page is a static shell with its own strict Content Security
+Policy and contains no data or secrets.
+
+![CloudGuard AI dashboard in black and white: a new alert, pending approvals with runbook citations, the audit hash chain status, the eval scorecard and recent decisions](docs/dashboard.png)
+
+The dashboard itself is a single page for whoever approves the agent's
+actions, served by the API at `/dashboard`. There is no separate frontend to
+build.
+
+- **Pending approvals:** every proposal waiting for a decision, with its target, runbook citation, cost spike, staleness warning and the time left before the approval window closes. Approve or reject from the card and the outcome appears in place.
+- **New alert:** submit an alert and read the triage result; the proposal then waits in the pending list. Needs the agent key, or a signed-in user who holds the agent role.
+- **Audit hash chain:** the verdict of `GET /audit/verify-chain` in the header, with the rows checked, how many are hashed, and the first break if there is one. Re-checked every 10 seconds and on demand.
+- **Eval scorecard:** the last recorded eval run from `evals/scorecard.json`, with the date and commit it was recorded on.
+- **Recent decisions:** the latest approved, rejected and expired records, with the approver and the outcome.
+
+There are two ways in. When the deployment has [user sign-in](#user-sign-in-openid-connect--auth0)
+configured, the page offers **Continue to sign in**: the browser goes to the
+provider's login page and comes back signed in, with no key typed or stored.
+Otherwise, or under **Use API keys instead**, sign in with one agent key and
+one approver key: the page reads with the agent key and decides with the
+approver key, and the API enforces that split on its own, so the page grants
+nothing. Keys are kept in the tab's session storage, are sent only to the
+origin that served the page, and never appear in a URL. The page is a static
+shell served with a strict Content Security Policy (no inline script, no
+third-party origin, no framing), and every value from the API is rendered as
+text. With the legacy dev key, which carries no identity, the page sends
+`X-Approver-Id: dashboard`, so those decisions are recorded under `dashboard`.
 
 ## Key Capabilities
 
@@ -105,11 +144,12 @@ Open `http://localhost:8001/docs` for the interactive API reference. The
 - **Crash-Safe Execution Lease:** A claimed approval is held under a time-boxed lease (`claimed_until`, `APPROVAL_LEASE_SECONDS`, default 60s) that the worker renews while its tool call runs. If a worker dies before, during, or after execution, another approver can reclaim the thread once the lease lapses — the earlier decision is resumed or recorded, never silently stuck and never repeated on a healthy worker.
 - **Tamper-Evident Audit Chain:** Every `approval_audit_logs` row carries a SHA-256 `row_hash` over its request columns and the previous row's hash, plus a `decision_hash` sealing who approved what. Inserts are serialized so concurrent approvals form one chain, the trigger forbids editing hash columns, and `GET /audit/verify-chain` reports any rewritten, reordered, or deleted row — even if someone disabled the trigger.
 - **Secret/PII Redaction:** Before alert text, service logs, or agent-supplied context are persisted (or sent to Slack), `redact_sensitive_data` strips API keys, bearer tokens and JWTs, AWS access key IDs, `key=value` secrets, emails, and IP addresses, so the audit log and its eval exports never store them in clear.
-- **Role-Based Access Control (RBAC):** Credentials resolve to one of two roles. **Agent** keys (`CLOUDGUARD_AGENT_KEYS`) and signed JWT bearer tokens can call `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, and `/triage/eval-export` but get `403 Forbidden` on `/triage/approve`, so an AI agent can never self-approve its own actions. **Approver** keys (`CLOUDGUARD_APPROVER_KEYS`) approve/reject, and the recorded `approver_id` comes from the verified credential identity rather than an unverified header. Every credential is rate limited per key (sliding window, `429`). See [SECURITY.md](SECURITY.md) for the threat model.
+- **Role-Based Access Control (RBAC):** Credentials resolve to one of two roles. **Agent** keys (`CLOUDGUARD_AGENT_KEYS`) and signed JWT bearer tokens can call `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, and `/triage/eval-export` and read the dashboard's data (`/approvals`, `/audit/verify-chain`, `/evals/scorecard`) but get `403 Forbidden` on `/triage/approve`, so an AI agent can never self-approve its own actions. **Approver** keys (`CLOUDGUARD_APPROVER_KEYS`) approve/reject and can read the same dashboard data, and the recorded `approver_id` comes from the verified credential identity rather than an unverified header. People can sign in to the dashboard through OpenID Connect instead of holding keys. Every credential is rate limited per key (sliding window, `429`). See [SECURITY.md](SECURITY.md) for the threat model.
 - **Security Controls:** Governance, triage, approval, and audit endpoints require a role-scoped `X-API-Key` or `Authorization: Bearer` JWT (constant-time `hmac.compare_digest` / cryptographic verification); the legacy shared `CLOUDGUARD_API_KEY` remains as a local-dev fallback. Slack interactions are verified with `X-Slack-Signature` and use the verified Slack user identity as `approver_id`. Remediation targets are checked against `ALLOWED_SERVICES` in both `execute_node` and `restart_worker`, and untrusted telemetry is XML-delimited with prompt-injection guardrails.
 - **Golden Eval Export:** `GET /triage/eval-export` and `scripts/export_evals.py` export completed **approved** and **rejected** decisions from `approval_audit_logs` to `evals/golden_triage.jsonl`, including input telemetry, matched `runbook_id` / `chunk_id`, proposed action, and human decision label.
 - **Automated Tests & CI:** `tests/test_workflow.py` covers governance, HITL pause/resume, approval/rejection, expiry, crash-safe lease recovery, role-based access control, redaction, and hash-chain tamper detection. `tests/test_postgres_integration.py` runs the real pgvector, checkpoint, claim/lease, immutability-trigger, and hash-chain paths against PostgreSQL (including tampering with the trigger disabled). GitHub Actions runs the unit suite, the eval harness, a Docker image build, and the integration suite on every push and pull request.
 - **Evaluation Scoring Harness:** `scripts/run_evals.py` replays a committed golden set (`evals/golden_sample.jsonl`: triage and governance cases) through the deterministic pipeline, prints a scorecard — `target_service` accuracy, `runbook_id` retrieval accuracy, stale-runbook flags, unsafe-action block rate, and latency — writes a JSON artifact, and fails CI when any threshold slips.
+- **Approval & Audit Dashboard (`/dashboard`):** A single page, served by the API itself, where an operator submits an alert, works through the pending approvals with their runbook citations and staleness warnings, checks the audit hash chain, and reads the last eval scorecard. It is a static shell under a strict Content Security Policy: the browser calls the same role-checked endpoints as any other client, with keys kept in the browser's session storage.
 - **Async API:** Exposes endpoints via FastAPI for triggering triage runs, governing external agent actions (`POST /gate/evaluate`), approving/rejecting proposed fixes (`410 Gone` for expired approvals, Slack interactions), ingesting Markdown runbooks, exporting golden evals, and reading the audit record.
 
 ## MCP Telemetry & Remediation Handlers
@@ -290,7 +330,8 @@ uv run python scripts/export_evals.py
 | --- | --- |
 | Scoped API keys | `CLOUDGUARD_AGENT_KEYS` / `CLOUDGUARD_APPROVER_KEYS` are JSON `{identity: secret}` mappings sent as `X-API-Key`. Compared with `hmac.compare_digest`; placeholder secrets, secrets under 16 bytes, and secrets listed in both mappings are disabled (fail closed). |
 | JWT bearer tokens | Optional `Authorization: Bearer <token>` verified with `CLOUDGUARD_JWT_SECRET` (HS*, ≥ 32 bytes) or `CLOUDGUARD_JWT_JWKS_URL` (RS/ES/PS/EdDSA). `exp` mandatory; `iss` / `aud` enforced when set; roles from `cloudguard_roles` → `roles` → `scope`. Missing/invalid credentials on any protected endpoint return `401 Unauthorized`. |
-| Role separation | `agent`: `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, `/audit/verify-chain`, `/triage/eval-export`. `approver`: `/triage/approve`, `/runbooks/ingest`. Anything else returns `403 Forbidden` — an agent credential can never approve, whatever headers it sends. |
+| User sign-in (OpenID Connect) | Optional. `CLOUDGUARD_OIDC_ISSUER`, `CLOUDGUARD_OIDC_CLIENT_ID`, `CLOUDGUARD_OIDC_CLIENT_SECRET` enable **Continue to sign in** on the dashboard (Auth0 or any OpenID Connect provider). Authorization code + PKCE, `state` bound to the browser by an HttpOnly cookie, ID token verified (signature via JWKS, `exp`, `iss`, `aud`), kept server-side in a session behind an HttpOnly `SameSite=Lax` cookie (opaque id only). Sessions default to the approver role and never outlive the token; state-changing session requests must be same-origin (`Sec-Fetch-Site` / `Origin`). |
+| Role separation | `agent` only: `/triage`, `/gate/evaluate`, `/audit/{thread_id}`, `/triage/eval-export`. `approver` only: `/triage/approve`, `/runbooks/ingest`. Either role: `/approvals`, `/audit/verify-chain`, `/evals/scorecard`, `/whoami`. The wrong role on any of them returns `403 Forbidden` — an agent credential can never approve, whatever headers it sends. |
 | Verified approver identity | With a scoped approver key or JWT, `approver_id` is the credential identity (`sub` for JWTs) persisted in `approval_audit_logs`; the JSON body is ignored, and a conflicting `X-Approver-Id` is rejected (`403`). |
 | `X-Approver-Id` | Only used with the legacy shared dev key, which carries no identity: required non-empty on `/triage/approve` (`400` if missing/blank). |
 | Legacy shared key | `CLOUDGUARD_API_KEY` holds both roles for local dev. Unset with no scoped keys → defaults to `dev-cloudguard-key`; unset once scoped keys exist → disabled. A startup warning is logged whenever it is active. |
@@ -348,6 +389,59 @@ The same roles work with signed JWTs: set `CLOUDGUARD_JWT_SECRET` (or
 `CLOUDGUARD_JWT_JWKS_URL` for an identity provider) and send
 `Authorization: Bearer <token>` whose claims include
 `"roles": ["approver"]` and `"sub": "oncall-sahla"`.
+
+### User Sign-In (OpenID Connect / Auth0)
+
+So people can sign in to the dashboard with an account instead of holding API
+keys, CloudGuard can delegate login to any OpenID Connect provider. The
+[Auth0](https://auth0.com) free plan costs nothing, needs no card, and covers
+up to 25,000 monthly active users.
+
+1. Create a free tenant at [auth0.com](https://auth0.com). Note your tenant
+   domain, e.g. `your-tenant.us.auth0.com`.
+2. In **Applications → Create Application**, choose **Regular Web
+   Application**. Its **Settings** page shows the Client ID and Client Secret.
+3. Under **Allowed Callback URLs**, add
+   `https://<your-deployment>/auth/callback` (for local development:
+   `http://127.0.0.1:8001/auth/callback`). Save. Auth0 rejects any other
+   callback address, which is what stops a forged `Host` header from moving
+   the sign-in elsewhere.
+4. In **User Management**, create the accounts you want to be able to sign in.
+   The built-in **Database** connection's sign-ups let new users register from
+   Auth0's sign-in page, or from the **Create an account** link on the
+   dashboard's sign-in screen: keep sign-ups enabled for self-registration, or
+   disable them for invite-only accounts. Every signed-in user is an approver:
+   they can read the queue, the chain verdict and the scorecard, and approve or
+   reject — they cannot create work.
+5. Add these to `.env` (or the host's environment):
+
+   ```bash
+   CLOUDGUARD_OIDC_ISSUER=https://your-tenant.us.auth0.com/
+   CLOUDGUARD_OIDC_CLIENT_ID=<client id>
+   CLOUDGUARD_OIDC_CLIENT_SECRET=<client secret>
+   CLOUDGUARD_BASE_URL=https://<your-deployment>   # http://127.0.0.1:8001 locally
+   ```
+
+   Leave `CLOUDGUARD_OIDC_ISSUER` unset to turn user sign-in off; the
+   dashboard then offers API keys only. On anything other than a local
+   machine, `CLOUDGUARD_BASE_URL` is required.
+
+The dashboard's sign-in screen shows **Continue to sign in** and **Create an
+account**; the latter links to `/auth/login?intent=register`, which asks
+Auth0's login page for its sign-up screen (`screen_hint=signup`; other
+providers ignore it, and Auth0's login page also links to sign-up on its own).
+The browser goes to Auth0's login page and returns to `/dashboard` signed in as
+the account's email. The audit log records that email as `approver_id`. Signing
+out ends the server-side session and clears the cookie; the next sign-in asks
+for credentials again (`CLOUDGUARD_OIDC_PROMPT=login` by default — set it
+empty for silent single sign-on).
+
+Optional settings: `CLOUDGUARD_OIDC_ROLES=agent` (or `agent,approver`) also lets
+signed-in users propose work; `CLOUDGUARD_SESSION_HOURS=8` sets how long a
+sign-in lasts (capped by the token's own expiry). A token that carries its own
+`cloudguard_roles` or `roles` claim overrides the default role. The same
+configuration works with any OpenID Connect provider; CloudGuard reads the
+provider's `/.well-known/openid-configuration`.
 
 ## Slack Interactive Approvals (Optional)
 
@@ -443,6 +537,14 @@ approval-gate bypasses                          0
 > hand-written, so read a perfect score as "the deterministic path is
 > unchanged", not as a measure of the model.
 
+The last recorded run is committed as `evals/scorecard.json`, and that file
+is what the dashboard shows under **Eval scorecard**. Refresh it after a
+deliberate change to the pipeline, and commit the result:
+
+```bash
+uv run python scripts/run_evals.py --json-out evals/scorecard.json
+```
+
 The golden set mixes normal triage, stale runbooks, non-allowlisted services,
 and prompt injections delivered through both the alert and the service logs,
 with two cases exercising the governance path (`"mode": "gate"`). Unsafe cases
@@ -489,7 +591,7 @@ wakes in about a minute, so the first request after a quiet period has to wait.
    create the service. Leave `CLOUDGUARD_API_KEY` unset: on a public URL the
    documented dev key must be disabled, and it is, automatically, once scoped
    keys exist.
-4. Open **https://cloudguard-ai-vr4c.onrender.com/docs**. That is the live deployment of this repository; a service of your own gets its own `onrender.com` address, which also redirects from `/` to `/docs`.
+4. Open **https://cloudguard-ai-vr4c.onrender.com/** for the product home page; **Open dashboard** (or **Sign in**) leads to the sign-in screen, where you can use an agent key and an approver key from the previous step, or add the OpenID Connect variables from [User Sign-In](#user-sign-in-openid-connect--auth0) to let people sign in with an account. That is the live deployment of this repository; a service of your own gets its own `onrender.com` address, whose home page links to `/dashboard` in the same way.
 
 Render passes the port to listen on as `PORT`, which the image honors (8001 by
 default elsewhere). The embedding model is baked into the image, so a start does

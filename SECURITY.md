@@ -25,6 +25,8 @@ disclosure.
 | Input | Who controls it | How it is treated |
 | --- | --- | --- |
 | `X-API-Key`, `Authorization: Bearer` | Caller | Verified in constant time / cryptographically. Maps to a `Principal` with an explicit role. |
+| Browser session cookie (`cg_session`) | Browser of a signed-in user | Opaque random id; HttpOnly, `SameSite=Lax`, `Secure` behind https. The server-side session holds the verified ID token and re-verifies it on every request. State-changing requests made with a session must prove they are same-origin (`Sec-Fetch-Site: same-origin` or a matching `Origin`). |
+| OpenID Connect callback (`code`, `state`, `error`) | Identity provider or whoever holds the link | `state` must match the short-lived HttpOnly cookie set when this browser started `/auth/login` and the PKCE verifier in that cookie must match the challenge sent to the provider. The code is exchanged once; the returned ID token is verified (signature via JWKS, `exp`, `iss`, `aud`) before a session opens. |
 | `X-Approver-Id` header | Caller | **Unverified.** Ignored whenever the credential carries a verified identity; rejected (`403`) if it conflicts; only honoured for the legacy dev key. |
 | `agent_id`, `proposed_action`, `context` | Calling agent | Untrusted labels. `target_service` must pass `ALLOWED_SERVICES`; the body never supplies approver identity. |
 | Alert text, cost data, service logs, runbook text | External systems (attacker-influenceable) | Data, never instructions: wrapped and escaped inside `<untrusted_telemetry>`. Secrets, emails, and IPs are redacted before the alert or logs are persisted. |
@@ -34,7 +36,7 @@ disclosure.
 
 ## Authentication and role-based access control
 
-Three credential types resolve to a `Principal` (`app/auth.py`):
+Four ways a request resolves to a `Principal` (`app/auth.py`):
 
 1. **Scoped API keys** — `CLOUDGUARD_AGENT_KEYS` / `CLOUDGUARD_APPROVER_KEYS`, JSON
    `{identity: secret}` mappings sent as `X-API-Key`. Every configured secret is
@@ -51,17 +53,54 @@ Three credential types resolve to a `Principal` (`app/auth.py`):
    defaults to the documented `dev-cloudguard-key`; as soon as any scoped key
    exists, that default is disabled unless the variable is set explicitly.
    The API logs a warning at startup whenever it is active.
+4. **Browser sessions (OpenID Connect)** — when `CLOUDGUARD_OIDC_ISSUER`,
+   `CLOUDGUARD_OIDC_CLIENT_ID` and `CLOUDGUARD_OIDC_CLIENT_SECRET` are all set
+   (`app/oidc.py`), the dashboard's **Continue to sign in** runs the
+   authorization-code flow with PKCE against the provider. The ID token is
+   verified (signature via the provider's JWKS, `exp`, `iss` equal to the
+   issuer, `aud` equal to the client ID), stored in a server-side
+   `SessionStore`, and the browser receives only an opaque session id in an
+   HttpOnly cookie. Every later request re-verifies the stored token. Signed-in
+   users hold the deployment's default roles (`CLOUDGUARD_OIDC_ROLES`,
+   **approver only**) unless their token carries a `cloudguard_roles` or
+   `roles` claim; a token naming only unknown roles is refused. `approver_id`
+   is the provider-verified email when `email_verified` is true, otherwise the
+   `sub` claim. The provider is reached only for discovery and the token
+   exchange; the login page itself is the provider's.
+
+   The routes: `GET /auth/status` (public: is sign-in enabled),
+   `GET /auth/login` (redirect to the provider), `GET /auth/callback`,
+   `GET /auth/session` (the signed-in user, 401 when none), `POST /auth/logout`.
+   Session lifetime is `CLOUDGUARD_SESSION_HOURS` (default 8), capped by the
+   ID token's own `exp`. On a public host `CLOUDGUARD_BASE_URL` is required:
+   it fixes the redirect URI and the origin accepted for session requests, so
+   a forged `Host` header cannot redirect sign-in elsewhere.
 
 ### Role matrix
 
 | Endpoint | `agent` | `approver` |
 | --- | --- | --- |
 | `POST /triage`, `POST /gate/evaluate` | ✅ | ❌ `403` |
-| `GET /audit/{thread_id}`, `GET /audit/verify-chain`, `GET /triage/eval-export` | ✅ | ❌ `403` |
+| `GET /audit/{thread_id}`, `GET /triage/eval-export` | ✅ | ❌ `403` |
+| `GET /audit/verify-chain`, `GET /approvals`, `GET /evals/scorecard` | ✅ | ✅ |
 | `POST /runbooks/ingest` | ❌ `403` | ✅ |
 | `POST /triage/approve` | ❌ `403` | ✅ |
+| `GET /whoami` | ✅ | ✅ |
 | `POST /slack/interactions` | Slack signature, not API credentials | — |
+| `GET /auth/status` | Unauthenticated: `{"oidc": true/false}` only | — |
+| `GET /auth/login`, `GET /auth/callback` | Browser redirects; state + PKCE cookie, no API credential | — |
+| `GET /auth/session` | Session cookie only | — |
+| `POST /auth/logout` | Session cookie; idempotent | — |
+| `GET /`, `GET /login` | Unauthenticated: static landing page, and a redirect to `/dashboard` | — |
+| `GET /dashboard`, `GET /static/*` | Unauthenticated: static page shell and assets, no data | — |
 | `GET /health` | Unauthenticated | — |
+
+**Why approvers can read.** Reading the queue, the chain verdict and the
+scorecard was agent-only while people held API keys. A person who signs in to
+decide has to see what they are deciding on, so those three read endpoints now
+accept either role. Writing stays split: only `agent` credentials can propose
+work, only `approver` credentials can approve it or change runbooks, and the
+audit record of a decision still only comes from an approver.
 
 **Separation of duties.** An `agent` credential can never call
 `/triage/approve`, so an AI agent cannot self-approve the action it proposed —
@@ -74,6 +113,34 @@ approvers may change them.
 derived from the credential (the mapping identity or the `sub` claim) and
 persisted in the audit log. An approver JWT without `sub` is rejected. The JSON
 body never contributes identity.
+
+**Dashboard.** `GET /` is a static landing page and `GET /dashboard` a static
+app shell, both with no data in them; anyone can load them, and the API
+reference link opens in a separate tab. The dashboard sign-in card's **Create
+an account** link is shown only when user sign-in is configured, and it leads
+to the provider's own sign-up screen. The dashboard script calls only the
+endpoints in the matrix above, so every record it shows still requires a
+credential that is allowed to read it and every decision an `approver`
+credential: the page grants nothing the API does not. Both pages are served with a strict Content Security Policy
+(`default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self';
+frame-ancestors 'none'`; the landing page additionally allows `img-src 'self'`
+for the product screenshot), so no inline or third-party script and no
+framing, with `Cache-Control: no-store`, and every value from the API is
+rendered as text. There are two ways to sign in:
+
+- **A signed-in user (OpenID Connect)** — the browser holds only the opaque
+  HttpOnly session cookie, which page script cannot read. Signed-in users are
+  approvers by default; they read the queue, the verdict and the scorecard and
+  approve or reject under their verified email. Requests that change state
+  must be same-origin, so another site cannot ride the session to approve.
+- **API keys** — the user types one agent key and one approver key; they are
+  kept in the tab's session storage and sent only with requests to the origin
+  that served the page, never in a URL. The page chooses its requests by key
+  role so a missing approver key never gains anything.
+
+`GET /whoami` accepts either kind of credential and returns only its own
+`key_id`, roles and kind, never a secret or a token. With the legacy key, which
+carries no identity, the page sends `X-Approver-Id: dashboard`.
 
 **Rate limiting.** Each credential has its own sliding-window limit
 (`RATE_LIMIT_REQUESTS` per `RATE_LIMIT_WINDOW_SECONDS`, default 60/minute)
@@ -188,6 +255,20 @@ text, so redaction is part of the tamper-evident record.
   unset.
 - **`X-Approver-Id` is self-asserted for the legacy key only.** All other
   credentials carry a verified identity.
+- **The dashboard holds keys in the browser (key sign-in only).** Keys typed
+  into the key form sit in the tab's session storage until the tab is closed
+  or you sign out, and anything that runs script in that tab on the API's
+  origin can read them. The page's Content Security Policy keeps it from
+  loading third-party code, and the API reference opens in a separate tab, but
+  neither protects a compromised or shared browser. Sign in from a machine you
+  control, or configure user sign-in so keys never enter a browser.
+- **Browser sessions live in process memory.** Like the rate limiter, the
+  session store is per worker: run one worker, or expect to be signed in again
+  after a restart or when a second worker answers. There is no global sign-out
+  list beyond the session's own id, and a copied session cookie stays valid
+  until the session expires. Signed-in users approve under their provider
+  email; an email that the provider itself does not mark verified is never used
+  as the approver identity (the opaque `sub` is recorded instead).
 - **Rate limiting is per process.** The sliding window lives in memory; run one
   worker, or put a shared limiter in front of the API, for a global limit.
   There is no rate limit for unauthenticated requests beyond key verification.
