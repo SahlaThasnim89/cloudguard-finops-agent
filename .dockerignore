@@ -1,6 +1,6 @@
 # Keep the Docker build context small and free of local-only files.
-# The Dockerfile only copies pyproject.toml, uv.lock, app/, scripts/, and
-# runbooks/, so everything else is excluded here. (.env is never copied.)
+# The Dockerfile only copies pyproject.toml, uv.lock, app/, scripts/, runbooks/,
+# and evals/scorecard.json, so everything else is excluded here. (.env is never copied.)
 .git
 .github
 .venv
@@ -16,5 +16,6 @@ package-lock.json
 .pytest_cache
 .ruff_cache
 tests
-evals
+evals/*
+!evals/scorecard.json
 docker-compose.yml

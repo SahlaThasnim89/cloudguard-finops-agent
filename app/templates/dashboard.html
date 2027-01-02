@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="robots" content="noindex, nofollow">
+  <title>CloudGuard AI — Approvals &amp; Audit</title>
+  <link rel="stylesheet" href="/static/dashboard.css">
+</head>
+<body>
+  <header class="bar">
+    <div class="wrap bar-inner">
+      <div class="brand">
+        <span class="mark" aria-hidden="true"></span>
+        <div>
+          <div class="brand-name">CloudGuard AI</div>
+          <div class="brand-sub">Approvals &amp; audit</div>
+        </div>
+      </div>
+      <div class="bar-status">
+        <span id="chain-pill" class="pill pill--muted"><span class="dot"></span><span id="chain-pill-text">Chain not checked</span></span>
+        <a class="link" href="/docs" target="_blank" rel="noopener noreferrer">API reference ↗</a>
+        <button class="btn btn--ghost" id="theme" type="button" aria-pressed="false"><span class="theme-ico" aria-hidden="true"></span>Invert</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section id="login" class="login" aria-labelledby="login-title">
+      <div class="login-card">
+        <span class="mark mark--lg" aria-hidden="true"></span>
+        <h1 id="login-title">Sign in</h1>
+        <p class="lede">Review pending approvals, verify the audit hash chain and read the last eval scorecard.</p>
+        <div class="login-actions">
+          <button class="btn btn--solid btn--block" id="sso" type="button" hidden>Continue to sign in</button>
+          <a class="btn btn--ghost btn--block js-register" id="sso-register" href="/auth/login?intent=register" hidden>Create an account</a>
+          <button class="btn btn--ghost btn--block" id="keys-toggle" type="button" aria-pressed="false" aria-controls="keys-panel" hidden>Use API keys instead</button>
+        </div>
+        <p class="hint" id="sso-hint" hidden>You will be sent to your organization's sign-in page and brought back here. No key is stored in this browser.</p>
+        <div id="keys-panel">
+          <form id="login-form" autocomplete="off">
+            <div class="field">
+              <label for="agent-key">Agent key</label>
+              <input id="agent-key" type="password" spellcheck="false" autocomplete="off" required>
+            </div>
+            <div class="field">
+              <label for="approver-key">Approver key</label>
+              <input id="approver-key" type="password" spellcheck="false" autocomplete="off" required>
+            </div>
+            <div class="row">
+              <button class="btn btn--solid btn--grow" type="submit">Connect</button>
+              <button class="btn btn--ghost" id="reveal" type="button" aria-pressed="false">Show keys</button>
+            </div>
+          </form>
+          <p class="hint">The agent key lists approvals and starts a triage. The approver key approves or rejects. No single key can do both.</p>
+          <p class="hint">Keys stay in this tab's session storage and are sent only to this origin. They never appear in URLs or logs.</p>
+        </div>
+        <p id="login-msg" class="alert" role="status" aria-live="polite"></p>
+      </div>
+    </section>
+
+    <section id="app" hidden>
+      <div class="session">
+        <span class="session-who">Signed in as <code id="who-agent"></code><span class="sep" id="who-sep">and</span><code id="who-approver"></code></span>
+        <span class="session-actions">
+          <span id="refresh-state" class="hint"></span>
+          <button class="btn btn--ghost" id="refresh" type="button">Refresh</button>
+          <button class="btn btn--ghost" id="signout" type="button">Sign out</button>
+        </span>
+      </div>
+      <p id="msg" class="msg" role="status" aria-live="polite"></p>
+
+      <div class="grid grid--top">
+        <div class="stack">
+          <section class="panel" id="new-alert-panel" aria-labelledby="new-alert-title">
+            <h2 id="new-alert-title">New alert</h2>
+            <label class="sr-only" for="alert">Alert</label>
+            <textarea id="alert" rows="4">Daily AWS Bedrock/EC2 spend jumped from $45 to $310</textarea>
+            <div class="row">
+              <button class="btn btn--solid" id="submit" type="button">Start triage</button>
+              <span class="hint">Runs with the agent key. Remediation is simulated.</span>
+            </div>
+            <div id="triage-result" class="result" hidden></div>
+          </section>
+
+          <section class="panel panel--chain" aria-labelledby="chain-title">
+            <div class="row row--between">
+              <h2 id="chain-title">Audit hash chain</h2>
+              <button class="btn btn--ghost" id="verify" type="button">Verify now</button>
+            </div>
+            <dl id="chain" class="facts"></dl>
+            <div id="chain-errors"></div>
+            <p class="hint panel-note">Every record is hashed together with the previous record's hash, so a rewritten, reordered or deleted decision breaks the chain.</p>
+          </section>
+        </div>
+
+        <section class="panel" aria-labelledby="pending-title">
+          <div class="row row--between">
+            <h2 id="pending-title">Pending approvals <span id="pending-count" class="count">0</span></h2>
+          </div>
+          <div id="pending" class="stack"><p class="empty">Nothing is waiting for a decision.</p></div>
+        </section>
+      </div>
+
+      <div class="grid grid--bottom">
+        <section class="panel" aria-labelledby="scorecard-title">
+          <h2 id="scorecard-title">Eval scorecard</h2>
+          <p class="hint" id="scorecard-meta"></p>
+          <div class="table-wrap"><table class="table" id="scorecard"></table></div>
+        </section>
+
+        <section class="panel" aria-labelledby="decided-title">
+          <h2 id="decided-title">Recent decisions</h2>
+          <div class="table-wrap"><table class="table" id="decided"></table></div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <footer>
+    <div class="wrap">CloudGuard AI · every decision is written to a tamper-evident audit chain · remediation is simulated unless DRY_RUN=false</div>
+  </footer>
+  <noscript><p class="noscript">The dashboard needs JavaScript. Use the <a href="/docs">API reference</a> instead.</p></noscript>
+  <script src="/static/dashboard.js" defer></script>
+</body>
+</html>
